@@ -63,3 +63,7 @@ TODO:
 - store sequences and queries
 - sequences can make os calls? to pick up data? That would be incredibly useful.
 - cluster mode: desteks that can read each other, also replicate data.
+
+## License
+
+Vibey is written by [Altocode](https://altocode.nl) and released into the public domain.
