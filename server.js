@@ -72,6 +72,7 @@ var CONFIG = cell.textToJS (fs.readFileSync ('config.4tx', 'utf8'));
 // *** LIBRARIES ***
 
 var cluster = require ('cluster');
+var crypto  = require ('crypto');
 var os      = require ('os');
 var Path    = require ('path');
 var sqlite  = require ('node:sqlite');
@@ -236,10 +237,142 @@ var db = function (day) {
    return dbs [day];
 }
 
+// Entries posted as text lines are deduplicated on raw against every line stored before, across all days.
+// seen.sqlite keeps a 16-byte hash of each such line and the day it was stored in. Once that day's file is deleted (rotation), the hash stops counting, so the line can be stored again.
+// The file name doesn't match YYYY-MM-DD.sqlite, so searches never see it.
+var seenDb;
+
+var seen = function () {
+   if (seenDb) return seenDb;
+   seenDb = new sqlite.DatabaseSync (Path.join (DATA, 'seen.sqlite'));
+   seenDb.exec ('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+   seenDb.exec ('CREATE TABLE IF NOT EXISTS seen (hash BLOB PRIMARY KEY, day TEXT NOT NULL) WITHOUT ROWID');
+   return seenDb;
+}
+
+var rollback = function (db) {
+   try {db.exec ('ROLLBACK')} catch (error) {}
+}
+
+// Stores parsed entries, skipping those marked `dedup` whose raw is already stored. Returns {count, duplicates}.
+// seen is write-locked (BEGIN IMMEDIATE) for the whole batch, so two posts (even from different cluster workers) can't both store the same line.
+// seen commits last: if a day fails, the batch's hashes roll back with it. A crash between the commits can only let a line be stored twice later, never lose one.
+var store = function (entries) {
+   var s = seen (), days = {}, exists = {}, duplicates = 0;
+   var lookup = s.prepare ('SELECT day FROM seen WHERE hash = ?');
+   var mark   = s.prepare ('INSERT OR REPLACE INTO seen (hash, day) VALUES (?, ?)');
+   s.exec ('BEGIN IMMEDIATE');
+   try {
+      dale.go (entries, function (entry) {
+         var day = entry.t.slice (0, 10);
+         if (entry.dedup) {
+            var hash = crypto.createHash ('sha256').update (entry.raw).digest ().subarray (0, 16);
+            var found = lookup.get (hash);
+            if (found) {
+               // A day in this batch counts as existing even if its file isn't created yet.
+               if (! days [found.day] && exists [found.day] === undefined) exists [found.day] = fs.existsSync (Path.join (DATA, found.day + '.sqlite'));
+               if (days [found.day] || exists [found.day]) return duplicates++;
+            }
+            mark.run (hash, day);
+         }
+         (days [day] = days [day] || []).push (entry);
+      });
+      dale.go (days, function (entries, day) {
+         var insert = db (day).prepare ('INSERT INTO log (t, tags, fields, raw) VALUES (?, ?, ?, ?)');
+         db (day).exec ('BEGIN');
+         try {
+            dale.go (entries, function (entry) {
+               insert.run (entry.t, JSON.stringify (entry.tags), JSON.stringify (entry.fields), entry.raw);
+            });
+            db (day).exec ('COMMIT');
+         }
+         catch (error) {
+            rollback (db (day));
+            throw error;
+         }
+      });
+      s.exec ('COMMIT');
+   }
+   catch (error) {
+      rollback (s);
+      throw error;
+   }
+   return {count: entries.length - duplicates, duplicates: duplicates};
+}
+
+var lines = function (text) {
+   return dale.fil (text.split (/\r?\n/), undefined, function (line) {
+      if (line.trim ()) return line;
+   });
+}
+
+// POST /log with a body that isn't JSON: lines are parsed and stored chunk by chunk as they arrive, so the body is never held in memory whole and logs are searchable while the upload runs (e.g. `tail -f app.log | curl -T - localhost:5454/log`).
+// It goes as far as it can: whatever was stored stays stored, if the client goes away or a write fails. A partial last line from a client that went away is dropped.
+var streamLog = function (rq, rs) {
+   var tail = '', count = 0, duplicates = 0, failed = false, readError;
+
+   var flush = function (text) {
+      if (failed) return;
+      var entries = dale.go (lines (text), function (line) {
+         return {... parseLine (line), dedup: true};
+      });
+      if (! entries.length) return;
+      try {
+         var result = store (entries);
+         count += result.count;
+         duplicates += result.duplicates;
+      }
+      catch (error) {
+         failed = true;
+         clog ({priority: 'critical', type: 'Log stream write error', error: formatError (error), rqId: rs.log.id, count: count, duplicates: duplicates});
+         // The rest of the body is still read (and ignored) so the reply can get through.
+         reply (rs, 500, {error: 'Internal server error', count: count, duplicates: duplicates});
+      }
+   }
+
+   rq.setEncoding ('utf8');
+   rq.on ('data', function (chunk) {
+      var text = tail + chunk, cut = text.lastIndexOf ('\n');
+      tail = text.slice (cut + 1);
+      if (cut !== -1) flush (text.slice (0, cut));
+   });
+   rq.on ('end', function () {
+      flush (tail);
+      if (failed) return;
+      if (count === 0 && duplicates === 0) return reply (rs, 400, {error: 'No entries'});
+      reply (rs, 200, {count: count, duplicates: duplicates});
+   });
+   rq.on ('close', function () {
+      if (! rq.complete) clog ({priority: 'important', type: 'Interrupted log stream', rqId: rs.log.id, count: count, duplicates: duplicates, error: formatError (readError), partial: tail.length ? tail : undefined});
+   });
+   // A read error (e.g. `aborted`) is always followed by close, which logs it.
+   rq.on ('error', function (error) {
+      readError = error;
+   });
+}
+
 // *** READER THREADS ***
 
 // One reader thread per core, started on this process's first search. Each runs one day's query at a time (see READER THREAD at the top).
+// Threads are stopped after IDLE_MS without work, and started again by the next search.
 var pool = {threads: [], queue: []};
+
+var IDLE_MS = 30000, idleTimer;
+
+var stopWhenIdle = function () {
+   clearTimeout (idleTimer);
+   if (pool.queue.length || dale.stop (pool.threads, true, function (thread) {return !! thread.job}) === true) return;
+   idleTimer = setTimeout (function () {
+      // Emptying pool.threads first means the exit handler won't respawn these threads, and the next search starts a fresh pool.
+      var threads = pool.threads;
+      pool.threads = [];
+      dale.go (threads, function (thread) {
+         // Close the connections inside the thread first, so SQLite can clean up -wal/-shm files, then end the thread.
+         thread.onClosed = function () {thread.worker.terminate ()};
+         thread.worker.postMessage ({close: true});
+      });
+   }, IDLE_MS);
+}
 
 var spawn = function (index) {
    var thread = {worker: new Worker (__filename, {workerData: {DATA: DATA}}), job: undefined};
@@ -270,9 +403,10 @@ var pump = function () {
       thread.job = pool.queue.shift ();
       thread.worker.postMessage ({day: thread.job.day, query: thread.job.query, limit: thread.job.limit, skip: thread.job.skip});
    });
+   stopWhenIdle ();
 }
 
-// Searches days (newest first) in parallel, but assembles rows strictly in day order, so results and `next` match a sequential scan.
+// Searches days (in the order given) in parallel, but assembles rows strictly in that order, so results and `next` match a sequential scan.
 // Returns a cancel function: queued days are dropped, and days already running are killed if `kill` is true (client went away).
 var search = function (days, query, limit, startDay, offset, done) {
    if (! pool.threads.length) dale.go (dale.times (os.availableParallelism ()), function (n) {spawn (n - 1)});
@@ -342,6 +476,7 @@ var routes = [
          ]],
          ['body', [
             ['script', {src: 'assets/gotob/gotoB.min.js'}],
+            ['script', {src: 'assets/chart.js/dist/chart.umd.js'}],
             ['script', {src: 'client.js'}],
          ]]
       ]]
@@ -353,11 +488,14 @@ var routes = [
    ['get', '/client.js', cicek.file],
 
    ['post', '/log', function (rq, rs) {
+      if (rq.streaming) return streamLog (rq, rs);
+
+      // JSON body: one entry or an array of them. Strings in it are text lines, and are deduplicated like streamed lines.
       var entries = [];
       dale.go (type (rq.body) === 'array' ? rq.body : [rq.body], function (entry) {
          if (type (entry) !== 'string') return entries.push (denull (entry));
-         dale.go (entry.split ('\n'), function (line) {
-            if (line.trim ()) entries.push (line);
+         dale.go (lines (entry), function (line) {
+            entries.push (line);
          });
       });
       if (entries.length === 0) return reply (rs, 400, {error: 'No entries'});
@@ -367,23 +505,9 @@ var routes = [
       });
       if (invalid !== undefined) return reply (rs, 400, {error: 'Invalid entry', index: invalid});
 
-      var days = {};
-      dale.go (entries, function (entry) {
-         entry = parseEntry (entry);
-         var day = entry.t.slice (0, 10);
-         (days [day] = days [day] || []).push (entry);
-      });
-
-      dale.go (days, function (entries, day) {
-         var insert = db (day).prepare ('INSERT INTO log (t, tags, fields, raw) VALUES (?, ?, ?, ?)');
-         db (day).exec ('BEGIN');
-         dale.go (entries, function (entry) {
-            insert.run (entry.t, JSON.stringify (entry.tags), JSON.stringify (entry.fields), entry.raw);
-         });
-         db (day).exec ('COMMIT');
-      });
-
-      reply (rs, 200, {count: entries.length});
+      reply (rs, 200, store (dale.go (entries, function (entry) {
+         return {... parseEntry (entry), dedup: type (entry) === 'string'};
+      })));
    }],
 
    ['get', '/log', function (rq, rs) {
@@ -396,15 +520,24 @@ var routes = [
       var offset = params.offset === undefined ? 0 : Number (params.offset);
       if (! Number.isInteger (offset) || offset < 0) return reply (rs, 400, {error: 'offset must be a non-negative integer'});
       if (params.day !== undefined && ! /^\d{4}-\d{2}-\d{2}$/.test (params.day)) return reply (rs, 400, {error: 'day must be YYYY-MM-DD'});
+      if (params.from !== undefined && ! /^\d{4}-\d{2}-\d{2}$/.test (params.from)) return reply (rs, 400, {error: 'from must be YYYY-MM-DD'});
+      // skip drops that many rows first (for @page:N), so the search collects skip + limit rows and returns the last `limit` of them.
+      var skip = params.skip === undefined ? 0 : Number (params.skip);
+      if (! Number.isInteger (skip) || skip < 0 || skip > 100000) return reply (rs, 400, {error: 'skip must be an integer between 0 and 100000'});
 
-      var days = dale.fil (fs.readdirSync (DATA).sort ().reverse (), undefined, function (file) {
+      // Days go newest first, or oldest first with old=true. `day` (from a previous page's `next`) is where to resume, so the days before it in that order are skipped.
+      // `from` skips the days before it altogether (the query itself still filters by time within that first day).
+      var old = params.old === 'true';
+      var files = fs.readdirSync (DATA).sort ();
+      var days = dale.fil (old ? files : files.reverse (), undefined, function (file) {
          var day = (file.match (/^(\d{4}-\d{2}-\d{2})\.sqlite$/) || []) [1];
-         if (day && (params.day === undefined || day <= params.day)) return day;
+         if (! day || (params.from !== undefined && day < params.from)) return;
+         if (params.day === undefined || (old ? day >= params.day : day <= params.day)) return day;
       });
 
-      var cancel = search (days, query, limit, params.day, offset, function (error, rows, next) {
+      var cancel = search (days, query, skip + limit, params.day, offset, function (error, rows, next) {
          if (error) return reply (rs, 400, {error: error});
-         reply (rs, 200, {rows: rows, next: next});
+         reply (rs, 200, {rows: rows.slice (skip), next: next});
       });
 
       // If the client goes away (e.g. it cancelled because the query changed), drop the search, killing any day queries still running.
@@ -429,6 +562,7 @@ dale.go (['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT', 'SIGUSR1', 'SIGUSR2', 'SIGPI
             dale.go (dbs, function (db) {
                try {db.close ()} catch (error) {}
             });
+            if (seenDb) try {seenDb.close ()} catch (error) {}
             process.exit (0);
          }
          var pending = pool.threads.length;
@@ -518,9 +652,19 @@ cicek.avant = function (request, response, routes) {
    cicek.router (request, response, routes);
 }
 
+// POST /log bodies that aren't JSON are left unread for streamLog, instead of cicek buffering them whole.
+// That includes form-encoded bodies (curl's default for -d and --data-binary), since log lines are never really forms.
+var fork = cicek.fork;
+
+cicek.fork = function (request, response, route) {
+   if (request.method !== 'post' || request.url !== '/log' || /application\/json/i.test (request.headers ['content-type'] || '')) return fork (request, response, route);
+   request.streaming = true;
+   route [2] (request, response);
+}
+
 cicek.apres = function (rs) {
    clog ({
-      priority: rs.log.code >= 500 ? 'critical' : (rs.log >= 400 ? 'important' : undefined),
+      priority: rs.log.code >= 500 ? 'critical' : (rs.log.code >= 400 ? 'important' : undefined),
       type: 'Response',
       rqId: rs.log.id,
       method: rs.log.method,
@@ -550,3 +694,11 @@ var server = cicek.listen ({port: CONFIG.port}, dale.go (routes, function (route
    }
    return route;
 }));
+
+// Node cuts off requests that take over 5 minutes to arrive by default, which would kill long-running log streams. headersTimeout still guards against slow headers.
+if (server) server.requestTimeout = 0;
+
+// cicek's clientError listener only logs, and with a listener Node no longer destroys the socket itself. Without this, a client that goes away mid-body leaves the socket open, and the request never closes.
+if (server) server.on ('clientError', function (error, socket) {
+   socket.destroy ();
+});

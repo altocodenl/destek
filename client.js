@@ -22,27 +22,287 @@ var quote = function (text) {
    return "'" + text.replace (/'/g, "''") + "'";
 }
 
-var toSQL = function (query) {
-   var terms = query.match (/(?:[^\s"]+|"[^"]*")+/g) || [];
-   var conditions = dale.go (terms, function (term) {
-      var match = term.match (/^([\w.-]+):(.+)$/);
-      var field = match ? match [1] : undefined;
-      var value = (match ? match [2] : term).replace (/"/g, '');
-      var column = ! field ? 'raw' : (field === 'tag' ? 'value' : "json_extract (fields, '$.\"" + field + "\"')");
-      // Smart case: an all-lowercase term matches any case via LIKE (ASCII case-insensitive, and much faster than lower ()); any uppercase makes it case-sensitive.
-      var condition = value === value.toLowerCase ()
-         ? column + ' LIKE ' + quote ('%' + value.replace (/[\\%_]/g, '\\$&') + '%') + " ESCAPE '\\'"
-         : 'instr (' + column + ', ' + quote (value) + ') > 0';
-      return field === 'tag' ? 'EXISTS (SELECT 1 FROM json_each (tags) WHERE ' + condition + ')' : condition;
+// Turns one search term (`word`, `"two words"`, `field:value`, `tag:value`) into a SQL condition.
+var toCondition = function (term) {
+   var match = term.match (/^([\w.-]+):(.+)$/);
+   var field = match ? match [1] : undefined;
+   var value = (match ? match [2] : term).replace (/"/g, '');
+   var column = ! field ? 'raw' : (field === 'tag' ? 'value' : "json_extract (fields, '$.\"" + field + "\"')");
+   // Smart case: an all-lowercase term matches any case via LIKE (ASCII case-insensitive, and much faster than lower ()); any uppercase makes it case-sensitive.
+   var condition = value === value.toLowerCase ()
+      ? column + ' LIKE ' + quote ('%' + value.replace (/[\\%_]/g, '\\$&') + '%') + " ESCAPE '\\'"
+      : 'instr (' + column + ', ' + quote (value) + ') > 0';
+   return field === 'tag' ? 'EXISTS (SELECT 1 FROM json_each (tags) WHERE ' + condition + ')' : condition;
+}
+
+// Splits a query into its search terms and its directives:
+// - @not negates the term after it: `a @not b` is a AND NOT b. A log without the field counts as not matching it, so `@not code:500` keeps logs that have no code.
+// - @ctx:N shows N logs on each side of each match, as neighbors in time within the same day.
+// - @old shows the oldest logs first.
+// - @last:N keeps only logs from the last N days; @lasty:N, @lastM:N, @lasth:N, @lastm:N, @lasts:N count in years, months, hours, minutes, seconds.
+// - Charts, one point per day:
+//   - @count: how many logs match.
+//   - @count:field: how many matching logs have each value of the field.
+//   - @sum:field, @avg:field, @min:field, @max:field: over the field's numeric values in matching logs.
+//   - @pN:field: the Nth percentile (nearest rank) of the field's numeric values in matching logs, as in @p95:ms.
+//   - @values:field: how many distinct values the field takes in matching logs.
+//   - @values: how many distinct top-level keys the fields of matching logs have (which fields exist, and how many logs have each).
+//   A suffix of y, M, h, m or s makes it one point per year, month, hour, minute or second instead: @countM, @avgm:ms, @p99h:ms.
+// Only one chart for now: the first chart directive wins.
+var UNITS = {y: 'year', M: 'month', h: 'hour', m: 'minute', s: 'second'};
+
+var parse = function (query) {
+   var parsed = {terms: [], ctx: 0};
+   dale.go (query.match (/(?:[^\s"]+|"[^"]*")+/g) || [], function (term) {
+      var match = term.match (/^@ctx:(\d+)$/);
+      if (match) return parsed.ctx = Number (match [1]);
+      if (term === '@old') return parsed.old = true;
+      match = term.match (/^@last([yMhms]?):(\d+)$/);
+      if (match) {
+         if (! parsed.last) parsed.last = {unit: UNITS [match [1]] || 'day', n: Number (match [2])};
+         return;
+      }
+      match = term.match (/^@(count|values)([yMhms]?)$/) || term.match (/^@(count|sum|avg|min|max|values|p\d{1,3})([yMhms]?):([\w.-]+)$/);
+      if (match && (match [1] [0] !== 'p' || Number (match [1].slice (1)) <= 100)) {
+         if (! parsed.metric) parsed.metric = {kind: match [1] [0] === 'p' ? 'p' : match [1], unit: UNITS [match [2]] || 'day', field: match [3]};
+         if (parsed.metric.kind === 'p' && ! parsed.metric.pct) parsed.metric.pct = Number (match [1].slice (1));
+         return;
+      }
+      parsed.terms.push (term);
    });
-   return 'SELECT * FROM logs' + (conditions.length ? ' WHERE ' + conditions.join (' AND ') : '') + ' ORDER BY t DESC';
+   return parsed;
+}
+
+// The start of the @last window, as an ISO date, counting back from `now` (a timestamp, fixed per query so that pages agree).
+var since = function (last, now) {
+   var date = new Date (now);
+   if (last.unit === 'year')   date.setUTCFullYear (date.getUTCFullYear () - last.n);
+   if (last.unit === 'month')  date.setUTCMonth (date.getUTCMonth () - last.n);
+   if (last.unit === 'day')    date.setUTCDate (date.getUTCDate () - last.n);
+   if (last.unit === 'hour')   date.setTime (date.getTime () - last.n * 60 * 60 * 1000);
+   if (last.unit === 'minute') date.setTime (date.getTime () - last.n * 60 * 1000);
+   if (last.unit === 'second') date.setTime (date.getTime () - last.n * 1000);
+   return date.toISOString ();
+}
+
+var toSQL = function (query, now) {
+   var parsed = parse (query), terms = parsed.terms, ctx = parsed.ctx, metric = parsed.metric;
+   // Terms are ANDed, except that @or joins the two terms around it with OR: `a b @or c d` is a AND (b OR c) AND d, and `a @or b @or c` is (a OR b OR c).
+   // @not negates the next term (also inside an @or: `a @or @not b`). A @or with no term on one side, or a @not with no term after it, is ignored.
+   var groups = [], or = false, not = false;
+   dale.go (terms, function (term) {
+      if (term === '@or') return or = groups.length > 0;
+      if (term === '@not') return not = ! not;
+      // A condition is NULL when the log lacks the field; COALESCE makes that a non-match, so NOT keeps those logs.
+      var condition = not ? 'NOT COALESCE (' + toCondition (term) + ', 0)' : toCondition (term);
+      if (or) groups [groups.length - 1].push (condition);
+      else groups.push ([condition]);
+      or = not = false;
+   });
+   var conditions = dale.go (groups, function (ors) {
+      return ors.length > 1 ? '(' + ors.join (' OR ') + ')' : ors [0];
+   });
+   if (parsed.last) conditions.push ('t >= ' + quote (since (parsed.last, now)));
+   // Charts return one row per bucket (per bucket and value for @count:field and @values:field), with n = how many logs went into it.
+   // Buckets are prefixes of t (an ISO date): `2026`, `2026-11`, `2026-11-27`, `2026-11-27T10`, `2026-11-27T10:05`, `2026-11-27T10:05:03`.
+   // Each day file is queried separately, so a year or month bucket comes back as one row per day: drawChart merges them.
+   // That's why @values returns its distinct values rather than COUNT (DISTINCT): distinct counts from different days can't be added up.
+   if (metric) {
+      var bucket = metric.unit === 'day' ? 'day' : 'substr (t, 1, ' + {year: 4, month: 7, hour: 13, minute: 16, second: 19} [metric.unit] + ')';
+      var path = "'$.\"" + metric.field + "\"'", value = 'json_extract (fields, ' + path + ')', select;
+      var where = function () {return conditions.length ? ' WHERE ' + conditions.join (' AND ') : ''};
+      // @values without a field: each top-level key of fields, with how many logs have it, like @values:field does with values.
+      // Logs are filtered (and bucketed) in a subquery first, so that json_each's own columns (key, value, id, type...) can't clash with the conditions.
+      // It groups by k.key, not by the alias: a bare `value` in GROUP BY would be json_each's value column.
+      if (metric.kind === 'values' && ! metric.field) {
+         conditions.push ("json_type (fields) = 'object'");
+         return 'SELECT bucket, k.key AS value, COUNT (*) AS n FROM (SELECT ' + bucket + ' AS bucket, fields FROM logs' + where () + ') AS l, json_each (l.fields) AS k GROUP BY bucket, k.key';
+      }
+      if (! metric.field) select = 'COUNT (*) AS n';
+      else if (metric.kind === 'count' || metric.kind === 'values') {
+         conditions.push ('json_type (fields, ' + path + ') IS NOT NULL');
+         select = value + ' AS value, COUNT (*) AS n';
+      }
+      else {
+         // Only numbers count (SUM and AVG would read other text as 0, MIN and MAX would compare it as text).
+         conditions.push ("json_type (fields, " + path + ") IN ('integer', 'real')");
+         if (metric.kind === 'p') {
+            // Percentiles of different days can't be combined, so year and month buckets get each value with its count, and drawChart finds the percentile.
+            if (metric.unit === 'year' || metric.unit === 'month') return 'SELECT ' + bucket + ' AS bucket, ' + value + ' AS value, COUNT (*) AS n FROM logs' + where () + ' GROUP BY bucket, value';
+            // Smaller buckets fit in one day file: the nearest-rank percentile is the value at position ceil (n * pct / 100) in sorted order.
+            return 'SELECT bucket, v AS value, n FROM (SELECT bucket, v, ROW_NUMBER () OVER (PARTITION BY bucket ORDER BY v) AS rank, COUNT (*) OVER (PARTITION BY bucket) AS n FROM (SELECT ' + bucket + ' AS bucket, ' + value + ' AS v FROM logs' + where () + ')) WHERE rank = MAX (1, (n * ' + metric.pct + ' + 99) / 100)';
+         }
+         select = metric.kind.toUpperCase () + ' (' + value + ') AS value, COUNT (*) AS n';
+      }
+      return 'SELECT ' + bucket + ' AS bucket, ' + select + ' FROM logs' + where () + ' GROUP BY bucket' + ((metric.kind === 'count' || metric.kind === 'values') && metric.field ? ', value' : '');
+   }
+   // @old flips the order within each day; the server flips the order of the days (see `old` in the logs query).
+   var dir = parsed.old ? 'ASC' : 'DESC';
+   if (! ctx || ! conditions.length) return 'SELECT * FROM logs' + (conditions.length ? ' WHERE ' + conditions.join (' AND ') : '') + ' ORDER BY t ' + dir + ', id ' + dir;
+   // Each condition is 0 or 1 (NULL for a missing field), so MAX over the window is 1 when any log within ctx rows matches. Overlapping contexts merge, without duplicates.
+   // pos is each log's position in the day, newest first whatever the display order, so the client can tell which results are contiguous and how far each one is from a match.
+   var hit = '(' + conditions.join (' AND ') + ')';
+   return 'SELECT * FROM (SELECT *, ' + hit + ' AS hit, MAX ' + hit + ' OVER (ORDER BY t DESC, id DESC ROWS BETWEEN ' + ctx + ' PRECEDING AND ' + ctx + ' FOLLOWING) AS near, ROW_NUMBER () OVER (ORDER BY t DESC, id DESC) AS pos FROM logs) WHERE near ORDER BY t ' + dir + ', id ' + dir;
 }
 
 // The XHR of the logs query in flight, if any.
 var inflight;
 
+// A fresh object per logs query: responses from any earlier query (or earlier page) are ignored.
+var current;
+
+// Logs come in pages of this many.
+var PAGE = 100;
+
+// @page:N (anywhere in the query, also after raw SQL) shows the Nth page of logs. The arrows rewrite it in the query, so a query is always copy-pastable with its page.
+var PAGE_TERM = /(^|\s)@page:(\d+)(?=\s|$)/;
+
+var pageOf = function (query) {
+   var match = query.match (PAGE_TERM);
+   return {n: match ? Math.max (1, Number (match [2])) : 1, rest: query.replace (PAGE_TERM, '$1').trim ()};
+}
+
+// Page 1 is the default, so it's written as no @page at all.
+var withPage = function (query, n) {
+   var rest = query.match (PAGE_TERM) ? query.replace (PAGE_TERM, '$1').replace (/\s+$/, '') : query.replace (/\s+$/, '');
+   if (n === 1) return rest;
+   return query.match (PAGE_TERM) ? query.replace (PAGE_TERM, '$1@page:' + n) : rest + ' @page:' + n;
+}
+
+// The query (without @page) last run, and when: changing only the page keeps that moment, so @last covers the same window on every page.
+var lastRun = {};
+
 // The timeout that fires the logs query once typing pauses.
 var debounce;
+
+// *** CHART ***
+
+// The Chart.js instance currently drawn, if any.
+var chart;
+
+var palette = ['#94b8ff', '#ff7a75', '#7ee2a8', '#ffd27a', '#c39bff', '#6fd8e6', '#ff9fd0', '#c8d17a'];
+
+// What a chart shows, shared by the chart and the table below it: a label per bucket with hits (oldest first), and the series drawn over them.
+// @count gives stacked bars, one series per value; everything else gives a line with one series, plus how many logs went into each point (n).
+var chartData = function (metric) {
+   // Only buckets with at least one hit, oldest first.
+   var days = dale.keys (dale.obj (metric.rows, function (row) {
+      if (row.n > 0) return [row.bucket, true];
+   })).sort ();
+   // `2026-11-27T10` reads as `2026-11-27 10:00`, `2026-11-27T10:05` as `2026-11-27 10:05`.
+   var labels = dale.go (days, function (day) {
+      return day.replace ('T', ' ') + (metric.unit === 'hour' ? ':00' : '');
+   });
+
+   if (metric.kind === 'count') {
+      // One stacked series per value: the 8 most frequent, the rest summed as 'other'.
+      var counts = {}, totals = {};
+      dale.go (metric.rows, function (row) {
+         var value = metric.field ? String (row.value) : 'logs';
+         counts [row.bucket] = counts [row.bucket] || {};
+         counts [row.bucket] [value] = (counts [row.bucket] [value] || 0) + row.n;
+         totals [value] = (totals [value] || 0) + row.n;
+      });
+      var values = dale.keys (totals).sort (function (a, b) {return totals [b] - totals [a]});
+      var top = values.slice (0, palette.length), rest = values.slice (palette.length);
+      var datasets = dale.go (top, function (value, k) {
+         return {label: value, backgroundColor: palette [k], data: dale.go (days, function (day) {
+            return (counts [day] || {}) [value] || 0;
+         })};
+      });
+      if (rest.length) datasets.push ({label: 'other (' + rest.length + ')', backgroundColor: css.colors.dgray, data: dale.go (days, function (day) {
+         return dale.acc (rest, 0, function (sum, value) {return sum + ((counts [day] || {}) [value] || 0)});
+      })});
+      return {type: 'bar', labels: labels, datasets: datasets};
+   }
+
+   // sum, avg, min, max and values: one value per bucket, as a line.
+   // Rows for the same bucket (from different days, or different values for @values) are merged: avg is weighted by n, which makes it exact.
+   var byDay = {}, all = {}, name = (metric.kind === 'p' ? 'p' + metric.pct : metric.kind) + ' ' + (metric.field || 'keys');
+   dale.go (metric.rows, function (row) {
+      var merged = byDay [row.bucket];
+      // Percentile rows are values with their counts (or, for buckets inside a day, the percentile itself with the bucket's count): collected here, resolved below.
+      if (metric.kind === 'p') {
+         merged = byDay [row.bucket] = merged || {pairs: [], n: 0};
+         merged.pairs.push ([row.value, row.n]);
+         return merged.n += row.n;
+      }
+      // Each distinct value is kept with how many logs have it, per bucket and across all buckets. The type goes in the key so that 1 and '1' stay apart.
+      if (metric.kind === 'values') {
+         merged = byDay [row.bucket] = merged || {values: {}, n: 0};
+         var key = typeof row.value + ':' + row.value;
+         merged.values [key] = merged.values [key] || {value: row.value, n: 0};
+         merged.values [key].n += row.n;
+         merged.value = dale.keys (merged.values).length;
+         all [key] = all [key] || {value: row.value, n: 0};
+         all [key].n += row.n;
+         return merged.n += row.n;
+      }
+      if (! merged) return byDay [row.bucket] = {value: row.value, n: row.n};
+      if (metric.kind === 'sum') merged.value += row.value;
+      if (metric.kind === 'min') merged.value = Math.min (merged.value, row.value);
+      if (metric.kind === 'max') merged.value = Math.max (merged.value, row.value);
+      if (metric.kind === 'avg') merged.value = (merged.value * merged.n + row.value * row.n) / (merged.n + row.n);
+      merged.n += row.n;
+   });
+   // Nearest rank: the smallest value with at least ceil (n * pct / 100) logs at or below it.
+   if (metric.kind === 'p') dale.go (byDay, function (merged) {
+      var rank = Math.max (1, Math.ceil (merged.n * metric.pct / 100)), seen = 0;
+      merged.pairs.sort (function (a, b) {return a [0] - b [0]});
+      dale.stop (merged.pairs, true, function (pair) {
+         seen += pair [1];
+         if (seen >= rank) return merged.value = pair [0], true;
+      });
+   });
+   // Distinct values as [value, n] pairs, most frequent first.
+   var sortValues = function (values) {
+      return dale.go (values, function (v) {return [v.value, v.n]}).sort (function (a, b) {return b [1] - a [1]});
+   }
+   var data = {type: 'line', labels: labels, datasets: [{
+      label: name,
+      borderColor: palette [0],
+      backgroundColor: palette [0],
+      data: dale.go (days, function (day) {
+         return byDay [day].value;
+      }),
+   }], n: dale.go (days, function (day) {
+      return byDay [day].n;
+   })};
+   // @values also gives the distinct values in each bucket, and across all of them.
+   if (metric.kind === 'values') {
+      data.values = dale.go (days, function (day) {
+         return sortValues (byDay [day].values);
+      });
+      data.all = sortValues (all);
+   }
+   return data;
+}
+
+// Line values are rounded to two decimals, in the tooltip and in the table.
+var round = function (value) {
+   return Math.round (value * 100) / 100;
+}
+
+var drawChart = function () {
+   if (chart) chart.destroy ();
+   chart = undefined;
+   var metric = B.get ('metric'), canvas = document.getElementById ('chart');
+   if (! metric || ! canvas || ! window.Chart) return;
+
+   Chart.defaults.color = css.colors.dgray;
+   Chart.defaults.borderColor = css.colors.dborder;
+
+   var data = chartData (metric);
+   var config = {type: data.type, data: {labels: data.labels, datasets: data.datasets}};
+   if (data.type === 'bar') config.options = {scales: {x: {stacked: true}, y: {stacked: true, beginAtZero: true}}};
+   else config.options = {scales: {y: {beginAtZero: true}}, plugins: {tooltip: {callbacks: {label: function (item) {
+      var n = data.n [item.dataIndex];
+      return item.dataset.label + ': ' + round (item.raw) + ' (' + n + (n === 1 ? ' log)' : ' logs)');
+   }}}}};
+   config.options.animation = false;
+   config.options.maintainAspectRatio = false;
+   chart = new Chart (canvas, config);
+}
 
 // *** NATIVE RESPONDERS ***
 
@@ -77,25 +337,87 @@ B.mrespond ([
    ['query', 'logs', function (x) {
       // Cancel the previous query's request; the server stops scanning when the connection closes.
       if (inflight) inflight.abort ();
-      var query = B.get ('query') || '';
-      var sql = /^\s*(select|with)\b/i.test (query) ? query : toSQL (query);
-      var start = Date.now ();
+      var token = current = {};
+      var page = pageOf (B.get ('query') || ''), query = page.rest;
+      var now = query === lastRun.query && page.n !== lastRun.page ? lastRun.now : Date.now ();
+      lastRun = {query: query, page: page.n, now: now};
+      var isSQL = /^\s*(select|with)\b/i.test (query);
+      var sql = isSQL ? query : toSQL (query, now);
+      var parsed = isSQL ? {} : parse (query), metric = parsed.metric, old = parsed.old;
+      // Charts always load everything, so they ignore @page.
+      B.call (x, 'set', 'page', metric ? 1 : page.n);
+      var skip = metric ? 0 : (page.n - 1) * PAGE;
+      // With @last, the server can skip whole day files that end before the window starts.
+      var from = parsed.last ? since (parsed.last, now).slice (0, 10) : undefined;
+      var start = Date.now (), rows = [], pages = 0;
       B.call (x, 'set', 'status', {pending: true});
-      var request = c.ajax ('get', '/log?limit=100&query=' + encodeURIComponent (sql), {}, '', function (error, rs) {
-         if (inflight === request.xhr) inflight = undefined;
-         if (query !== (B.get ('query') || '')) return;
-         var ms = Date.now () - start;
-         if (error && error.status === 0) return B.call (x, 'set', 'status', {ms: ms, error: 'network error'});
-         if (error) {
-            B.call (x, 'set', 'status', {ms: ms, error: 'error'});
-            return B.call (x, 'set', 'error', (teishi.parse (error.responseText) || {}).error || error.responseText);
-         }
-         B.call (x, 'set', 'status', {ms: ms, count: rs.body.rows.length, more: !! rs.body.next});
-         B.call (x, 'rem', [], 'error');
-         B.call (x, 'set', 'logs', rs.body.rows);
-         B.call (x, 'set', 'next', rs.body.next);
+      var fetch = function (next) {
+         var url = '/log?limit=' + (metric ? 1000 : PAGE) + '&query=' + encodeURIComponent (sql) + (old ? '&old=true' : '') + (from ? '&from=' + from : '') + (skip ? '&skip=' + skip : '') + (next ? '&day=' + next.day + '&offset=' + next.offset : '');
+         var request = c.ajax ('get', url, {}, '', function (error, rs) {
+            if (inflight === request.xhr) inflight = undefined;
+            if (token !== current) return;
+            var ms = Date.now () - start;
+            if (error && error.status === 0) return B.call (x, 'set', 'status', {ms: ms, error: 'network error'});
+            if (error) {
+               B.call (x, 'set', 'status', {ms: ms, error: 'error'});
+               return B.call (x, 'set', 'error', (teishi.parse (error.responseText) || {}).error || error.responseText);
+            }
+            rows = rows.concat (rs.body.rows);
+            // A chart needs every day, so metrics keep paging (up to 10 pages of 1000 rows) instead of stopping at the first page.
+            if (metric && rs.body.next && ++pages < 10) return fetch (rs.body.next);
+            B.call (x, 'rem', [], 'error');
+            if (metric) {
+               var buckets = dale.keys (dale.obj (rows, function (row) {if (row.n > 0) return [row.bucket, true]})).length;
+               B.call (x, 'set', 'status', {ms: ms, count: buckets, more: !! rs.body.next, unit: metric.unit});
+               B.call (x, 'set', 'logs', []);
+               B.call (x, 'rem', [], 'next');
+               return B.call (x, 'set', 'metric', {kind: metric.kind, unit: metric.unit, field: metric.field, pct: metric.pct, rows: rows});
+            }
+            B.call (x, 'set', 'status', {ms: ms, count: rows.length, more: !! rs.body.next});
+            B.call (x, 'rem', [], 'metric');
+            B.call (x, 'set', 'logs', rows);
+            B.call (x, 'set', 'next', rs.body.next);
+         });
+         if (request) inflight = request.xhr;
+      }
+      fetch ();
+   }],
+
+   // Posts the file as text/plain, so the server stores it line by line as it arrives (and deduplicates its lines), whatever the file's own type.
+   ['upload', 'file', function (x, file) {
+      if (! file) return;
+      // Clearing the input means picking the same file again still fires onchange.
+      document.getElementById ('file').value = '';
+      B.call (x, 'set', 'upload', {pending: true, name: file.name});
+      fetch ('/log', {method: 'POST', headers: {'content-type': 'text/plain; charset=utf-8'}, body: file}).then (function (response) {
+         return response.text ().then (function (text) {
+            var body = teishi.parse (text) || {};
+            if (! response.ok) return B.call (x, 'set', 'upload', {name: file.name, error: body.error || text, count: body.count, duplicates: body.duplicates});
+            B.call (x, 'set', 'upload', {name: file.name, count: body.count, duplicates: body.duplicates});
+            B.call (x, 'query', 'logs');
+         });
+      }).catch (function () {
+         B.call (x, 'set', 'upload', {name: file.name, error: 'network error'});
       });
-      if (request) inflight = request.xhr;
+   }],
+
+   // The arrows only rewrite @page in the query; the query change runs it.
+   ['page', 'next', function (x) {
+      if (! B.get ('next')) return;
+      B.call (x, 'set', 'query', withPage (B.get ('query') || '', (B.get ('page') || 1) + 1));
+   }],
+
+   ['page', 'prev', function (x) {
+      var page = B.get ('page') || 1;
+      if (page < 2) return;
+      B.call (x, 'set', 'query', withPage (B.get ('query') || '', page - 1));
+   }],
+
+   // Chart.js draws on the canvas imperatively, so the chart is redrawn after the view has rendered the canvas.
+   ['change', 'metric', function (x) {
+      // A new chart starts with its lists of values folded.
+      B.call (x, 'rem', ['show'], 'values');
+      setTimeout (drawChart);
    }],
 ]);
 
@@ -185,42 +507,203 @@ views.value = function (value) {
    return ['div', {class: 'text'}, value];
 }
 
+// Splits context results into blocks of contiguous logs (overlapping contexts form one block).
+// Each log gets a gutter: ● for a match, +n/−n for a log n positions after/before its nearest match.
+views.context = function (logs, row) {
+   var blocks = [];
+   dale.go (logs, function (log, k) {
+      var prev = logs [k - 1];
+      // Neighbors differ in pos by exactly 1: +1 when newest first, −1 with @old.
+      if (! prev || prev.day !== log.day || Math.abs (log.pos - prev.pos) !== 1) blocks.push ([]);
+      blocks [blocks.length - 1].push (k);
+   });
+   return dale.go (blocks, function (block) {
+      var hits = dale.fil (block, undefined, function (k) {
+         if (logs [k].hit) return logs [k].pos;
+      });
+      return ['div', {class: 'b--dfield bl bw1 mb4 pl2'}, dale.go (block, function (k) {
+         var log = logs [k], label = '';
+         if (log.hit) label = '●';
+         // A block cut by pagination can have no match on this page: its logs get no label.
+         else if (hits.length) {
+            var nearest = hits [0];
+            dale.go (hits, function (pos) {
+               if (Math.abs (pos - log.pos) < Math.abs (nearest - log.pos)) nearest = pos;
+            });
+            // pos counts from the newest log, so a smaller pos is a later log (in either display order).
+            label = (log.pos < nearest ? '+' : '−') + Math.abs (nearest - log.pos);
+         }
+         return ['div', {class: 'flex' + (log.hit ? '' : ' o-50')}, [
+            ['div', {class: (log.hit ? 'dfield' : 'dgray') + ' flex-none pr2 pt2 tr', style: 'width: 4ch'}, label],
+            row (log, k),
+         ]];
+      })];
+   });
+}
+
+// How many distinct values a list shows before '+N more'.
+var VALUES = 20;
+
+// Distinct values (from @values) as pills with their counts. Lists longer than VALUES are cut, with a '+N more' that expands them (and 'less' to fold them back).
+// `key` names the list in ['show', 'values'], so each one expands on its own.
+views.values = function (values, key, expanded) {
+   var shown = expanded ? values : values.slice (0, VALUES);
+   var toggle = function (label, value) {
+      return ['span', {class: 'dgray dib mb1 pointer pv1 underline', onclick: B.ev ('set', ['show', 'values', key], value)}, label];
+   }
+   return [
+      dale.go (shown, function (pair) {
+         return ['span', {class: 'bg-dborder br-pill dfield dib mb1 mr1 ph2 pv1'}, [
+            String (pair [0]),
+            ['span', {class: 'dgray ml1'}, pair [1]],
+         ]];
+      }),
+      values.length <= VALUES ? '' : (expanded ? toggle ('less', false) : toggle ('+' + (values.length - VALUES) + ' more', true)),
+   ];
+}
+
+// The chart's values as a table, one row per bucket in the same order as the chart.
+// Stacked bars get a column per series (plus a total when there's more than one); a line gets its value and how many logs went into it.
+// @values also gets the distinct values themselves, and a first row 'all' with the distinct values across every bucket.
+// The table is its own view, so expanding a list of values doesn't redraw the chart.
+views.chartTable = function (metric) {
+   var data = chartData (metric), line = data.type === 'line', hasValues = !! data.values;
+   var headers = [metric.unit].concat (dale.go (data.datasets, function (dataset) {return dataset.label}));
+   if (line) headers.push ('logs');
+   else if (data.datasets.length > 1) headers.push ('total');
+   if (hasValues) headers.push ('values');
+   return B.view (['show', 'values'], function (expanded) {
+      expanded = expanded || {};
+      var row = function (label, values, distinct, k, classes) {
+         return ['tr', {class: 'row ' + classes}, [
+            ['td', {class: 'nowrap pa2 v-top'}, label],
+            dale.go (values, function (value) {
+               return ['td', {class: 'pa2 tr v-top'}, value];
+            }),
+            hasValues ? ['td', {class: 'pa2 v-top'}, views.values (distinct, k, expanded [k])] : '',
+         ]];
+      }
+      return ['div', {class: 'code f6 logs'}, ['table', {class: 'collapse'}, [
+         ['tr', dale.go (headers, function (header, k) {
+            return ['th', {class: 'b--dborder bb bt dfield fw6 pa2 ' + (k && ! (hasValues && k === headers.length - 1) ? 'tr' : 'tl')}, header];
+         })],
+         hasValues ? row ('all', [data.all.length, dale.acc (data.n, 0, function (sum, n) {return sum + n})], data.all, 'all', 'b--dfield bb fw6') : '',
+         dale.go (data.labels, function (label, k) {
+            var values = dale.go (data.datasets, function (dataset) {
+               return line ? round (dataset.data [k]) : dataset.data [k];
+            });
+            if (line) values.push (data.n [k]);
+            else if (data.datasets.length > 1) values.push (dale.acc (values, 0, function (sum, value) {return sum + value}));
+            return row (label, values, hasValues ? data.values [k] : [], k, k % 2 ? 'stripe' : '');
+         }),
+      ]]];
+   });
+}
+
 views.main = function () {
    return ['div', {class: 'pa4 sans-serif'}, [
       ['style', css.style],
       // lith.css can't express @keyframes, so the pending pulse goes in as plain CSS.
       ['style', '@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}.pending{animation:pulse 1s ease-in-out infinite}'],
+      B.view ('upload', function (upload) {
+         var pending = upload && upload.pending, text, color = 'dgray';
+         if (pending) text = 'Adding ' + upload.name + '…', color = 'dfield pending';
+         else if (upload) {
+            var counts = upload.count === undefined ? '' : upload.count + ' added, ' + upload.duplicates + ' duplicate' + (upload.duplicates === 1 ? '' : 's');
+            if (upload.error) text = 'Failed to add ' + upload.name + ' (' + upload.error + ')' + (counts ? ': ' + counts : ''), color = 'dred';
+            else text = upload.name + ': ' + counts;
+         }
+         return ['div', {class: 'flex items-center justify-end mb3'}, [
+            text ? ['span', {class: color + ' f6 mr3'}, text] : '',
+            // The file input stays hidden: the button opens it.
+            ['input', {id: 'file', type: 'file', class: 'dn', onchange: B.ev ('upload', 'file', {raw: 'this.files [0]'})}],
+            ['span', {class: 'b--dborder ba br2 f6 ph3 pv2 ' + (pending ? 'dborder' : 'dfield pointer'), title: 'Add logs from a file', onclick: pending ? undefined : "document.getElementById ('file').click ()"}, '+ add'],
+         ]];
+      }),
       B.view ('query', function (query) {
          return ['input', {
             autofocus: true,
             class: 'b--dborder ba bg-dinput br2 code dtext f4 mb3 outline-0 pa3 query w-100',
             oninput: B.ev ('set', 'query'),
-            placeholder: 'tag:nginx status:500 "hello there" — or SELECT ...',
+            placeholder: 'tag:nginx status:500 "hello there" @ctx:6 — or SELECT ...',
             value: query,
          }];
       }),
-      B.view ('status', function (status) {
+      B.view ([['status'], ['page'], ['next']], function (status, page, next) {
          if (! status) return ['div'];
          if (status.pending) return ['div', {class: 'dfield f6 mb3 pending'}, 'Querying…'];
          var took = ' in ' + status.ms.toLocaleString () + ' ms';
          if (status.error) return ['div', {class: 'dred f6 mb3'}, 'Failed (' + status.error + ')' + took];
-         return ['div', {class: 'dgray f6 mb3'}, (status.more ? status.count + '+' : status.count) + (status.count === 1 && ! status.more ? ' result' : ' results') + took];
+         var unit = status.unit || 'result';
+         var back = page && ! status.unit ? page - 1 : 0;
+         // After the first page, show which results these are: every page before this one was full.
+         var text = back
+            ? (status.count ? (back * PAGE + 1) + '–' + (back * PAGE + status.count) + ' ' + unit + 's' : 'No results on page ' + page)
+            : (status.more ? status.count + '+' : status.count) + ' ' + unit + (status.count === 1 && ! status.more ? '' : 's');
+         // Charts load every page at once, so arrows are only for logs, and only when there's another page.
+         var arrow = function (label, enabled, verb) {
+            var attributes = {class: 'b--dborder ba br2 ph2 ml2 ' + (enabled ? 'dfield pointer' : 'dborder'), title: verb === 'prev' ? 'Previous page' : 'Next page'};
+            if (enabled) attributes.onclick = B.ev ('page', verb);
+            return ['span', attributes, label];
+         }
+         return ['div', {class: 'dgray f6 mb3'}, [
+            text + took,
+            ! status.unit && (back || next) ? [arrow ('←', back > 0, 'prev'), arrow ('→', !! next, 'next')] : '',
+         ]];
       }),
-      B.view ([['error'], ['logs'], ['show', 'raw']], function (error, logs, showRaw) {
+      B.view ([['error'], ['metric']], function (error, metric) {
+         if (error || ! metric) return ['div'];
+         if (dale.stop (metric.rows, true, function (row) {return row.n > 0}) !== true) return ['div', {class: 'dgray'}, 'No results'];
+         return ['div', [
+            ['div', {class: 'mb3', style: 'height: 360px; position: relative'}, ['canvas', {id: 'chart'}]],
+            views.chartTable (metric),
+         ]];
+      }),
+      B.view ([['error'], ['logs'], ['show', 'raw'], ['metric']], function (error, logs, showRaw, metric) {
          if (error) return ['pre', {class: 'dred f6'}, error];
+         if (metric) return ['div'];
          if (! logs || ! logs.length) return ['div', {class: 'dgray'}, 'No results'];
          var hasRaw = inc (dale.keys (logs [0]), 'raw');
+         // Context queries (@ctx:N) mark matches with `hit` and give each log its `pos` in the day.
+         var hasCtx = inc (dale.keys (logs [0]), 'near');
          var columns = dale.fil (dale.keys (logs [0]), undefined, function (column) {
-            if (! inc (['day', 'fields', 'id', 'raw'], column)) return column;
+            if (! inc (['day', 'fields', 'id', 'raw'].concat (hasCtx ? ['hit', 'near', 'pos'] : []), column)) return column;
          });
          var fields = dale.go (logs, function (log) {
             var parsed = type (log.fields) === 'string' ? teishi.parse (log.fields) : log.fields;
             return type (parsed) === 'object' ? parsed : {};
          });
          var cell = function (column, value) {
-            if (column === 't') return ['td', {class: 'nowrap pa2 v-top', title: value}, ago (value)];
+            if (column === 't') {
+               var date = new Date (value);
+               // toISOString is always UTC: yyyy-mm-ddThh:mm:ss.mmmZ
+               var iso = isNaN (date.getTime ()) ? '' : date.toISOString ();
+               return ['td', {class: 'nowrap pa2 v-top', title: value}, [
+                  ago (value),
+                  iso ? [['br'], ['span', {class: 'dgray f6'}, iso.slice (0, 10)], ['br'], ['span', {class: 'dgray f6'}, iso.slice (11, 23)]] : [],
+               ]];
+            }
             if (column === 'tags' && type (value) === 'string' && type (teishi.parse (value)) === 'array') value = teishi.parse (value);
             return ['td', {class: 'pa2 v-top'}, views.value (value)];
+         }
+         var row = function (log, k) {
+            var fieldColumns = dale.keys (fields [k]).sort (function (a, b) {
+               return a.toLowerCase ().localeCompare (b.toLowerCase ());
+            });
+            return ['table', {class: 'collapse mb2' + (k % 2 ? ' stripe' : '')}, [
+               ['tr', dale.go (columns.concat (fieldColumns, showRaw && hasRaw ? ['raw'] : []), function (column) {
+                  return ['th', {class: 'b--dborder bb bt dfield fw6 pa2 tl'}, column];
+               })],
+               ['tr', {class: 'row'}, [
+                  dale.go (columns, function (column) {
+                     return cell (column, log [column]);
+                  }),
+                  dale.go (fieldColumns, function (column) {
+                     return cell (undefined, fields [k] [column]);
+                  }),
+                  showRaw && hasRaw ? cell ('raw', log.raw) : '',
+               ]],
+            ]];
          }
          return ['div', [
             hasRaw ? ['label', {class: 'db dgray f6 mb2 pointer'}, [
@@ -232,25 +715,7 @@ views.main = function () {
                }],
                'Show raw',
             ]] : '',
-            ['div', {class: 'code f6 logs'}, dale.go (logs, function (log, k) {
-               var fieldColumns = dale.keys (fields [k]).sort (function (a, b) {
-                  return a.toLowerCase ().localeCompare (b.toLowerCase ());
-               });
-               return ['table', {class: 'collapse mb2' + (k % 2 ? ' stripe' : '')}, [
-                  ['tr', dale.go (columns.concat (fieldColumns, showRaw && hasRaw ? ['raw'] : []), function (column) {
-                     return ['th', {class: 'b--dborder bb bt dfield fw6 pa2 tl'}, column];
-                  })],
-                  ['tr', {class: 'row'}, [
-                     dale.go (columns, function (column) {
-                        return cell (column, log [column]);
-                     }),
-                     dale.go (fieldColumns, function (column) {
-                        return cell (undefined, fields [k] [column]);
-                     }),
-                     showRaw && hasRaw ? cell ('raw', log.raw) : '',
-                  ]],
-               ]];
-            })],
+            ['div', {class: 'code f6 logs'}, hasCtx ? views.context (logs, row) : dale.go (logs, row)],
          ]];
       }),
    ]];

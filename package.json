@@ -2,6 +2,7 @@
    "name": "destek",
    "version": "0.0.0",
    "dependencies": {
+      "chart.js": "4.4.1",
       "cicek":    "3.4.5",
       "dale":     "6.0.2",
       "gotob":    "2.3.2",
