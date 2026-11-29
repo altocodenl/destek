@@ -52,16 +52,25 @@ Destek is portable and performant, because it's just a thin layer on top of sqli
 1. Data is stored as files. They can simply be copied from place to place, or deleted after a certain period.
 2. They can be queried very quickly (roughly, 1 second per GB of data).
 
-
 TODO:
+- sequence
+   - on log vs cron; allow two crons to map to one sequence (like oninput/onchange firing something)
+   - http call
+   - sql call
+   - system call
+- saved query
+- queue
 - explain query language: @or, @ctx:N, @count:FIELD, @avg:FIELD, @min:FIELD, @max:FIELD, @values:FIELD, h/m/s/M/y suffix to most metric operations, @old, @page:N, @not, @last:N, @pN:field
 - explain that logs are deduplicated, expected to have dates or distinguishing features.
 - enrich logs on the POST (with tags or fields)
-- localhost bind by default, tokens
-- symmetric encryption for when https is not available? use the token (shared secret? the problem is the browser loading the code over http)
+- autodecode .tar.gz files
+- auth
+   - localhost bind by default, tokens
+   - symmetric encryption for when https is not available? use the token (shared secret? the problem is the browser loading the code over http)
 - docker + installation instructions
-- store sequences and queries
-- sequences can make os calls? to pick up data? That would be incredibly useful.
+
+IDEAS:
+- hash on top and bottom for deduplication? even with dates. I'm not convinced of filtering out all duplicates.
 - cluster mode: desteks that can read each other, also replicate data.
 
 ## License
