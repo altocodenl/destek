@@ -52,6 +52,13 @@ Destek is portable and performant, because it's just a thin layer on top of sqli
 1. Data is stored as files. They can simply be copied from place to place, or deleted after a certain period.
 2. They can be queried very quickly (roughly, 1 second per GB of data).
 
+## Sequence
+
+sequence ...
+trigger <cron|log>
+
+multiple triggers
+
 TODO:
 - sequence
    - on log vs cron; allow two crons to map to one sequence (like oninput/onchange firing something)
