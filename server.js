@@ -231,8 +231,8 @@ var dbs = {};
 
 var db = function (day) {
    if (dbs [day]) return dbs [day];
-   dbs [day] = new sqlite.DatabaseSync (Path.join (DATA, day + '.sqlite'));
-   dbs [day].exec ('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+   dbs [day] = new sqlite.DatabaseSync (Path.join (DATA, day + '.sqlite'), {timeout: 5000});
+   dbs [day].exec ('PRAGMA journal_mode = WAL');
    dbs [day].exec ('CREATE TABLE IF NOT EXISTS log (id INTEGER PRIMARY KEY, t TEXT NOT NULL, tags TEXT NOT NULL, fields TEXT NOT NULL, raw TEXT NOT NULL)');
    return dbs [day];
 }
@@ -244,8 +244,8 @@ var seenDb;
 
 var seen = function () {
    if (seenDb) return seenDb;
-   seenDb = new sqlite.DatabaseSync (Path.join (DATA, 'seen.sqlite'));
-   seenDb.exec ('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+   seenDb = new sqlite.DatabaseSync (Path.join (DATA, 'seen.sqlite'), {timeout: 5000});
+   seenDb.exec ('PRAGMA journal_mode = WAL');
    seenDb.exec ('CREATE TABLE IF NOT EXISTS seen (hash BLOB PRIMARY KEY, day TEXT NOT NULL) WITHOUT ROWID');
    return seenDb;
 }
