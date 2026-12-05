@@ -22,12 +22,17 @@ var quote = function (text) {
    return "'" + text.replace (/'/g, "''") + "'";
 }
 
+// A field name as a JSON path into fields: dots reach into nested objects, so `cpu.cores` is `$."cpu"."cores"`.
+var jsonPath = function (field) {
+   return quote ('$' + dale.go (field.split ('.'), function (key) {return '."' + key + '"'}).join (''));
+}
+
 // Turns one search term (`word`, `"two words"`, `field:value`, `tag:value`) into a SQL condition.
 var toCondition = function (term) {
    var match = term.match (/^([\w.-]+):(.+)$/);
    var field = match ? match [1] : undefined;
    var value = (match ? match [2] : term).replace (/"/g, '');
-   var column = ! field ? 'raw' : (field === 'tag' ? 'value' : "json_extract (fields, '$.\"" + field + "\"')");
+   var column = ! field ? 'raw' : (field === 'tag' ? 'value' : "json_extract (fields, " + jsonPath (field) + ")");
    // Smart case: an all-lowercase term matches any case via LIKE (ASCII case-insensitive, and much faster than lower ()); any uppercase makes it case-sensitive.
    var condition = value === value.toLowerCase ()
       ? column + ' LIKE ' + quote ('%' + value.replace (/[\\%_]/g, '\\$&') + '%') + " ESCAPE '\\'"
@@ -109,7 +114,7 @@ var toSQL = function (query, now) {
    // That's why @values returns its distinct values rather than COUNT (DISTINCT): distinct counts from different days can't be added up.
    if (metric) {
       var bucket = metric.unit === 'day' ? 'day' : 'substr (t, 1, ' + {year: 4, month: 7, hour: 13, minute: 16, second: 19} [metric.unit] + ')';
-      var path = "'$.\"" + metric.field + "\"'", value = 'json_extract (fields, ' + path + ')', select;
+      var path = metric.field && jsonPath (metric.field), value = 'json_extract (fields, ' + path + ')', select;
       var where = function () {return conditions.length ? ' WHERE ' + conditions.join (' AND ') : ''};
       // @values without a field: each top-level key of fields, with how many logs have it, like @values:field does with values.
       // Logs are filtered (and bucketed) in a subquery first, so that json_each's own columns (key, value, id, type...) can't clash with the conditions.
