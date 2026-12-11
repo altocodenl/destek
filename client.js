@@ -23,8 +23,11 @@ var quote = function (text) {
 }
 
 // A field name as a JSON path into fields: dots reach into nested objects, so `cpu.cores` is `$."cpu"."cores"`.
+// A number counts array elements from 1, so `disks.1.free` is `$."disks"[0]."free"`. An object key like "1" can't be reached by name.
 var jsonPath = function (field) {
-   return quote ('$' + dale.go (field.split ('.'), function (key) {return '."' + key + '"'}).join (''));
+   return quote ('$' + dale.go (field.split ('.'), function (key) {
+      return /^[1-9]\d*$/.test (key) ? '[' + (Number (key) - 1) + ']' : '."' + key + '"';
+   }).join (''));
 }
 
 // Turns one search term (`word`, `"two words"`, `field:value`, `tag:value`) into a SQL condition.
@@ -44,7 +47,7 @@ var toCondition = function (term) {
 // - @not negates the term after it: `a @not b` is a AND NOT b. A log without the field counts as not matching it, so `@not code:500` keeps logs that have no code.
 // - @ctx:N shows N logs on each side of each match, as neighbors in time within the same day.
 // - @old shows the oldest logs first.
-// - @last:N keeps only logs from the last N days; @lasty:N, @lastM:N, @lasth:N, @lastm:N, @lasts:N count in years, months, hours, minutes, seconds.
+// - @last:N keeps only logs from the last N days; @lasty:N, @lastM:N, @lastd:N, @lasth:N, @lastm:N, @lasts:N count in years, months, days (same as @last:N), hours, minutes, seconds.
 // - Charts, one point per day:
 //   - @count: how many logs match.
 //   - @count:field: how many matching logs have each value of the field.
@@ -52,9 +55,9 @@ var toCondition = function (term) {
 //   - @pN:field: the Nth percentile (nearest rank) of the field's numeric values in matching logs, as in @p95:ms.
 //   - @values:field: how many distinct values the field takes in matching logs.
 //   - @values: how many distinct top-level keys the fields of matching logs have (which fields exist, and how many logs have each).
-//   A suffix of y, M, h, m or s makes it one point per year, month, hour, minute or second instead: @countM, @avgm:ms, @p99h:ms.
+//   A suffix of y, M, d, h, m or s makes it one point per year, month, day (the default), hour, minute or second instead: @countM, @countd, @avgm:ms, @p99h:ms.
 // Only one chart for now: the first chart directive wins.
-var UNITS = {y: 'year', M: 'month', h: 'hour', m: 'minute', s: 'second'};
+var UNITS = {y: 'year', M: 'month', d: 'day', h: 'hour', m: 'minute', s: 'second'};
 
 var parse = function (query) {
    var parsed = {terms: [], ctx: 0};
@@ -62,12 +65,12 @@ var parse = function (query) {
       var match = term.match (/^@ctx:(\d+)$/);
       if (match) return parsed.ctx = Number (match [1]);
       if (term === '@old') return parsed.old = true;
-      match = term.match (/^@last([yMhms]?):(\d+)$/);
+      match = term.match (/^@last([yMdhms]?):(\d+)$/);
       if (match) {
          if (! parsed.last) parsed.last = {unit: UNITS [match [1]] || 'day', n: Number (match [2])};
          return;
       }
-      match = term.match (/^@(count|values)([yMhms]?)$/) || term.match (/^@(count|sum|avg|min|max|values|p\d{1,3})([yMhms]?):([\w.-]+)$/);
+      match = term.match (/^@(count|values)([yMdhms]?)$/) || term.match (/^@(count|sum|avg|min|max|values|p\d{1,3})([yMdhms]?):([\w.-]+)$/);
       if (match && (match [1] [0] !== 'p' || Number (match [1].slice (1)) <= 100)) {
          if (! parsed.metric) parsed.metric = {kind: match [1] [0] === 'p' ? 'p' : match [1], unit: UNITS [match [2]] || 'day', field: match [3]};
          if (parsed.metric.kind === 'p' && ! parsed.metric.pct) parsed.metric.pct = Number (match [1].slice (1));
