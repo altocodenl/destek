@@ -56,6 +56,8 @@ var toCondition = function (term) {
 //   - @values:field: how many distinct values the field takes in matching logs.
 //   - @values: how many distinct top-level keys the fields of matching logs have (which fields exist, and how many logs have each).
 //   A suffix of y, M, d, h, m or s makes it one point per year, month, day (the default), hour, minute or second instead: @countM, @countd, @avgm:ms, @p99h:ms.
+//   @group:field splits a chart into one series per value of the field (the 8 with most logs), as in @p95:ms @group:fn. Logs without the field go in `(none)`.
+//   @count @group:field is the same as @count:field; @count:a @group:b stacks a bar per pair of values. Without a chart, or without a field, @group is ignored.
 // Only one chart for now: the first chart directive wins.
 var UNITS = {y: 'year', M: 'month', d: 'day', h: 'hour', m: 'minute', s: 'second'};
 
@@ -76,8 +78,19 @@ var parse = function (query) {
          if (parsed.metric.kind === 'p' && ! parsed.metric.pct) parsed.metric.pct = Number (match [1].slice (1));
          return;
       }
+      if (/^@group:?$/.test (term)) return;
+      match = term.match (/^@group:([\w.-]+)$/);
+      if (match) {
+         if (! parsed.group) parsed.group = match [1];
+         return;
+      }
       parsed.terms.push (term);
    });
+   if (parsed.metric && parsed.group) {
+      // @count already splits by the values of its field.
+      if (parsed.metric.kind === 'count' && ! parsed.metric.field) parsed.metric.field = parsed.group;
+      else parsed.metric.group = parsed.group;
+   }
    return parsed;
 }
 
@@ -119,12 +132,14 @@ var toSQL = function (query, now) {
       var bucket = metric.unit === 'day' ? 'day' : 'substr (t, 1, ' + {year: 4, month: 7, hour: 13, minute: 16, second: 19} [metric.unit] + ')';
       var path = metric.field && jsonPath (metric.field), value = 'json_extract (fields, ' + path + ')', select;
       var where = function () {return conditions.length ? ' WHERE ' + conditions.join (' AND ') : ''};
+      // With @group, every query also returns grp (NULL for logs without the field) and groups by it, so rows are per bucket and group.
+      var grp = metric.group ? ', json_extract (fields, ' + jsonPath (metric.group) + ') AS grp' : '', byGrp = metric.group ? ', grp' : '';
       // @values without a field: each top-level key of fields, with how many logs have it, like @values:field does with values.
       // Logs are filtered (and bucketed) in a subquery first, so that json_each's own columns (key, value, id, type...) can't clash with the conditions.
       // It groups by k.key, not by the alias: a bare `value` in GROUP BY would be json_each's value column.
       if (metric.kind === 'values' && ! metric.field) {
          conditions.push ("json_type (fields) = 'object'");
-         return 'SELECT bucket, k.key AS value, COUNT (*) AS n FROM (SELECT ' + bucket + ' AS bucket, fields FROM logs' + where () + ') AS l, json_each (l.fields) AS k GROUP BY bucket, k.key';
+         return 'SELECT bucket' + byGrp + ', k.key AS value, COUNT (*) AS n FROM (SELECT ' + bucket + ' AS bucket' + grp + ', fields FROM logs' + where () + ') AS l, json_each (l.fields) AS k GROUP BY bucket' + byGrp + ', k.key';
       }
       if (! metric.field) select = 'COUNT (*) AS n';
       else if (metric.kind === 'count' || metric.kind === 'values') {
@@ -136,13 +151,13 @@ var toSQL = function (query, now) {
          conditions.push ("json_type (fields, " + path + ") IN ('integer', 'real')");
          if (metric.kind === 'p') {
             // Percentiles of different days can't be combined, so year and month buckets get each value with its count, and drawChart finds the percentile.
-            if (metric.unit === 'year' || metric.unit === 'month') return 'SELECT ' + bucket + ' AS bucket, ' + value + ' AS value, COUNT (*) AS n FROM logs' + where () + ' GROUP BY bucket, value';
+            if (metric.unit === 'year' || metric.unit === 'month') return 'SELECT ' + bucket + ' AS bucket' + grp + ', ' + value + ' AS value, COUNT (*) AS n FROM logs' + where () + ' GROUP BY bucket' + byGrp + ', value';
             // Smaller buckets fit in one day file: the nearest-rank percentile is the value at position ceil (n * pct / 100) in sorted order.
-            return 'SELECT bucket, v AS value, n FROM (SELECT bucket, v, ROW_NUMBER () OVER (PARTITION BY bucket ORDER BY v) AS rank, COUNT (*) OVER (PARTITION BY bucket) AS n FROM (SELECT ' + bucket + ' AS bucket, ' + value + ' AS v FROM logs' + where () + ')) WHERE rank = MAX (1, (n * ' + metric.pct + ' + 99) / 100)';
+            return 'SELECT bucket' + byGrp + ', v AS value, n FROM (SELECT bucket' + byGrp + ', v, ROW_NUMBER () OVER (PARTITION BY bucket' + byGrp + ' ORDER BY v) AS rank, COUNT (*) OVER (PARTITION BY bucket' + byGrp + ') AS n FROM (SELECT ' + bucket + ' AS bucket' + grp + ', ' + value + ' AS v FROM logs' + where () + ')) WHERE rank = MAX (1, (n * ' + metric.pct + ' + 99) / 100)';
          }
          select = metric.kind.toUpperCase () + ' (' + value + ') AS value, COUNT (*) AS n';
       }
-      return 'SELECT ' + bucket + ' AS bucket, ' + select + ' FROM logs' + where () + ' GROUP BY bucket' + ((metric.kind === 'count' || metric.kind === 'values') && metric.field ? ', value' : '');
+      return 'SELECT ' + bucket + ' AS bucket' + grp + ', ' + select + ' FROM logs' + where () + ' GROUP BY bucket' + byGrp + ((metric.kind === 'count' || metric.kind === 'values') && metric.field ? ', value' : '');
    }
    // @old flips the order within each day; the server flips the order of the days (see `old` in the logs query).
    var dir = parsed.old ? 'ASC' : 'DESC';
@@ -183,6 +198,17 @@ var lastRun = {};
 // The timeout that fires the logs query once typing pauses.
 var debounce;
 
+// Changes to the query less than a second apart (typing) share one history entry, so back goes to the query before them, not to the previous character.
+// `editing` is the timeout that ends the current entry; while it's pending, query changes replace that entry instead of adding one.
+var editing;
+
+// The query in the URL's hash. A hash typed by hand may not be valid percent-encoding (a bare `%`): then it's taken as is.
+var hashQuery = function () {
+   var hash = window.location.hash.slice (1);
+   try {return decodeURIComponent (hash)}
+   catch (error) {return hash}
+}
+
 // *** CHART ***
 
 // The Chart.js instance currently drawn, if any.
@@ -191,22 +217,26 @@ var chart;
 var palette = ['#94b8ff', '#ff7a75', '#7ee2a8', '#ffd27a', '#c39bff', '#6fd8e6', '#ff9fd0', '#c8d17a'];
 
 // What a chart shows, shared by the chart and the table below it: a label per bucket with hits (oldest first), and the series drawn over them.
-// @count gives stacked bars, one series per value; everything else gives a line with one series, plus how many logs went into each point (n).
+// @count gives stacked bars, one series per value; everything else gives a line (one per group with @group), each with how many logs went into each point (n).
 var chartData = function (metric) {
    // Only buckets with at least one hit, oldest first.
    var days = dale.keys (dale.obj (metric.rows, function (row) {
       if (row.n > 0) return [row.bucket, true];
    })).sort ();
    // `2026-11-27T10` reads as `2026-11-27 10:00`, `2026-11-27T10:05` as `2026-11-27 10:05`.
-   var labels = dale.go (days, function (day) {
+   var label = function (day) {
       return day.replace ('T', ' ') + (metric.unit === 'hour' ? ':00' : '');
-   });
+   }
+   var labels = dale.go (days, label);
+   var groupLabel = function (row) {
+      return row.grp === null || row.grp === undefined ? '(none)' : String (row.grp);
+   }
 
    if (metric.kind === 'count') {
-      // One stacked series per value: the 8 most frequent, the rest summed as 'other'.
+      // One stacked series per value (per group and value with @group): the 8 most frequent, the rest summed as 'other'.
       var counts = {}, totals = {};
       dale.go (metric.rows, function (row) {
-         var value = metric.field ? String (row.value) : 'logs';
+         var value = (metric.group ? groupLabel (row) + ' · ' : '') + (metric.field ? String (row.value) : 'logs');
          counts [row.bucket] = counts [row.bucket] || {};
          counts [row.bucket] [value] = (counts [row.bucket] [value] || 0) + row.n;
          totals [value] = (totals [value] || 0) + row.n;
@@ -224,11 +254,15 @@ var chartData = function (metric) {
       return {type: 'bar', labels: labels, datasets: datasets};
    }
 
-   // sum, avg, min, max and values: one value per bucket, as a line.
-   // Rows for the same bucket (from different days, or different values for @values) are merged: avg is weighted by n, which makes it exact.
-   var byDay = {}, all = {}, name = (metric.kind === 'p' ? 'p' + metric.pct : metric.kind) + ' ' + (metric.field || 'keys');
+   // sum, avg, min, max, pN and values: one value per bucket, as a line; with @group, one line per group.
+   // Rows for the same bucket and group (from different days, or different values for @values) are merged: avg is weighted by n, which makes it exact.
+   // Groups are keyed with their type, so that 1 and '1' stay apart.
+   var series = {}, all = {}, name = (metric.kind === 'p' ? 'p' + metric.pct : metric.kind) + ' ' + (metric.field || 'keys');
    dale.go (metric.rows, function (row) {
-      var merged = byDay [row.bucket];
+      var group = metric.group ? typeof row.grp + ':' + row.grp : '';
+      var s = series [group] = series [group] || {label: metric.group ? groupLabel (row) : name, byDay: {}, n: 0};
+      s.n += row.n;
+      var byDay = s.byDay, merged = byDay [row.bucket];
       // Percentile rows are values with their counts (or, for buckets inside a day, the percentile itself with the bucket's count): collected here, resolved below.
       if (metric.kind === 'p') {
          merged = byDay [row.bucket] = merged || {pairs: [], n: 0};
@@ -254,32 +288,50 @@ var chartData = function (metric) {
       merged.n += row.n;
    });
    // Nearest rank: the smallest value with at least ceil (n * pct / 100) logs at or below it.
-   if (metric.kind === 'p') dale.go (byDay, function (merged) {
-      var rank = Math.max (1, Math.ceil (merged.n * metric.pct / 100)), seen = 0;
-      merged.pairs.sort (function (a, b) {return a [0] - b [0]});
-      dale.stop (merged.pairs, true, function (pair) {
-         seen += pair [1];
-         if (seen >= rank) return merged.value = pair [0], true;
+   if (metric.kind === 'p') dale.go (series, function (s) {
+      dale.go (s.byDay, function (merged) {
+         var rank = Math.max (1, Math.ceil (merged.n * metric.pct / 100)), seen = 0;
+         merged.pairs.sort (function (a, b) {return a [0] - b [0]});
+         dale.stop (merged.pairs, true, function (pair) {
+            seen += pair [1];
+            if (seen >= rank) return merged.value = pair [0], true;
+         });
       });
    });
    // Distinct values as [value, n] pairs, most frequent first.
    var sortValues = function (values) {
       return dale.go (values, function (v) {return [v.value, v.n]}).sort (function (a, b) {return b [1] - a [1]});
    }
-   var data = {type: 'line', labels: labels, datasets: [{
-      label: name,
-      borderColor: palette [0],
-      backgroundColor: palette [0],
-      data: dale.go (days, function (day) {
-         return byDay [day].value;
-      }),
-   }], n: dale.go (days, function (day) {
-      return byDay [day].n;
+   // The 8 groups with most logs get a line. There's no 'other' line: percentiles of different groups can't be combined.
+   var ranked = dale.go (series, function (s) {return s}).sort (function (a, b) {return b.n - a.n});
+   var shown = ranked.slice (0, palette.length);
+   // Only buckets where a line shown has logs.
+   days = dale.keys (dale.acc (shown, {}, function (acc, s) {
+      dale.go (s.byDay, function (merged, day) {if (merged.n > 0) acc [day] = true});
+      return acc;
+   })).sort ();
+   var data = {type: 'line', labels: dale.go (days, label), hidden: ranked.length - shown.length, datasets: dale.go (shown, function (s, k) {
+      return {
+         label: s.label,
+         borderColor: palette [k],
+         backgroundColor: palette [k],
+         // A group without logs in a bucket leaves a gap there.
+         data: dale.go (days, function (day) {
+            return s.byDay [day] ? s.byDay [day].value : null;
+         }),
+         n: dale.go (days, function (day) {
+            return s.byDay [day] ? s.byDay [day].n : 0;
+         }),
+      };
    })};
-   // @values also gives the distinct values in each bucket, and across all of them.
-   if (metric.kind === 'values') {
+   // How many logs went into each bucket, across the lines shown.
+   data.n = dale.go (days, function (day, k) {
+      return dale.acc (data.datasets, 0, function (sum, dataset) {return sum + dataset.n [k]});
+   });
+   // @values (without @group) also gives the distinct values in each bucket, and across all of them.
+   if (metric.kind === 'values' && ! metric.group) {
       data.values = dale.go (days, function (day) {
-         return sortValues (byDay [day].values);
+         return sortValues (shown [0].byDay [day].values);
       });
       data.all = sortValues (all);
    }
@@ -304,9 +356,10 @@ var drawChart = function () {
    var config = {type: data.type, data: {labels: data.labels, datasets: data.datasets}};
    if (data.type === 'bar') config.options = {scales: {x: {stacked: true}, y: {stacked: true, beginAtZero: true}}};
    else config.options = {scales: {y: {beginAtZero: true}}, plugins: {tooltip: {callbacks: {label: function (item) {
-      var n = data.n [item.dataIndex];
+      var n = item.dataset.n [item.dataIndex];
       return item.dataset.label + ': ' + round (item.raw) + ' (' + n + (n === 1 ? ' log)' : ' logs)');
    }}}}};
+   if (data.hidden) config.options.plugins.title = {display: true, text: '+' + data.hidden + ' more group' + (data.hidden === 1 ? '' : 's') + ' not shown'};
    config.options.animation = false;
    config.options.maintainAspectRatio = false;
    chart = new Chart (canvas, config);
@@ -314,8 +367,14 @@ var drawChart = function () {
 
 // *** NATIVE RESPONDERS ***
 
-window.addEventListener ('hashchange', function () {
-   B.call ('read', 'hash');
+// Back and forward load the query in the URL. Stepping through entries made with pushState fires popstate (not always hashchange); editing the hash by hand fires hashchange.
+// When both fire, the second sets the same query, which isn't a change. Either way the entry being typed into is left, so typing after it starts a new one.
+dale.go (['popstate', 'hashchange'], function (event) {
+   window.addEventListener (event, function () {
+      clearTimeout (editing);
+      editing = undefined;
+      B.call ('read', 'hash');
+   });
 });
 
 // *** RESPONDERS ***
@@ -329,14 +388,21 @@ B.mrespond ([
    }],
 
    ['read', 'hash', function (x) {
-      B.call (x, 'set', 'query', decodeURIComponent (window.location.hash.slice (1)));
+      B.call (x, 'set', 'query', hashQuery ());
    }],
 
    ['change', 'query', function (x) {
       var query = B.get ('query') || '';
-      history.replaceState (null, '', query ? '#' + encodeURIComponent (query) : window.location.pathname + window.location.search);
-      // Debounce: only query once the user has stopped typing for 150ms.
       clearTimeout (debounce);
+      // A query that's already in the URL (from back, forward or a link) runs right away.
+      if (query === hashQuery ()) return B.call (x, 'query', 'logs');
+      // The URL always shows the query: a new history entry after a second without changes, the same entry before that.
+      var url = query ? '#' + encodeURIComponent (query) : window.location.pathname + window.location.search;
+      if (editing) history.replaceState (null, '', url);
+      else         history.pushState (null, '', url);
+      clearTimeout (editing);
+      editing = setTimeout (function () {editing = undefined}, 1000);
+      // Debounce: only query once the user has stopped typing for 150ms.
       debounce = setTimeout (function () {
          B.call (x, 'query', 'logs');
       }, 150);
@@ -379,7 +445,7 @@ B.mrespond ([
                B.call (x, 'set', 'status', {ms: ms, count: buckets, more: !! rs.body.next, unit: metric.unit});
                B.call (x, 'set', 'logs', []);
                B.call (x, 'rem', [], 'next');
-               return B.call (x, 'set', 'metric', {kind: metric.kind, unit: metric.unit, field: metric.field, pct: metric.pct, rows: rows});
+               return B.call (x, 'set', 'metric', {kind: metric.kind, unit: metric.unit, field: metric.field, pct: metric.pct, group: metric.group, rows: rows});
             }
             B.call (x, 'set', 'status', {ms: ms, count: rows.length, more: !! rs.body.next});
             B.call (x, 'rem', [], 'metric');
@@ -598,7 +664,9 @@ views.chartTable = function (metric) {
          hasValues ? row ('all', [data.all.length, dale.acc (data.n, 0, function (sum, n) {return sum + n})], data.all, 'all', 'b--dfield bb fw6') : '',
          dale.go (data.labels, function (label, k) {
             var values = dale.go (data.datasets, function (dataset) {
-               return line ? round (dataset.data [k]) : dataset.data [k];
+               // A gap in a group's line is an empty cell.
+               if (line) return dataset.data [k] === null ? '' : round (dataset.data [k]);
+               return dataset.data [k];
             });
             if (line) values.push (data.n [k]);
             else if (data.datasets.length > 1) values.push (dale.acc (values, 0, function (sum, value) {return sum + value}));
