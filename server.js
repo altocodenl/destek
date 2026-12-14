@@ -523,17 +523,18 @@ var routes = [
       if (! Number.isInteger (offset) || offset < 0) return reply (rs, 400, {error: 'offset must be a non-negative integer'});
       if (params.day !== undefined && ! /^\d{4}-\d{2}-\d{2}$/.test (params.day)) return reply (rs, 400, {error: 'day must be YYYY-MM-DD'});
       if (params.from !== undefined && ! /^\d{4}-\d{2}-\d{2}$/.test (params.from)) return reply (rs, 400, {error: 'from must be YYYY-MM-DD'});
+      if (params.to !== undefined && ! /^\d{4}-\d{2}-\d{2}$/.test (params.to)) return reply (rs, 400, {error: 'to must be YYYY-MM-DD'});
       // skip drops that many rows first (for @page:N), so the search collects skip + limit rows and returns the last `limit` of them.
       var skip = params.skip === undefined ? 0 : Number (params.skip);
       if (! Number.isInteger (skip) || skip < 0 || skip > 100000) return reply (rs, 400, {error: 'skip must be an integer between 0 and 100000'});
 
       // Days go newest first, or oldest first with old=true. `day` (from a previous page's `next`) is where to resume, so the days before it in that order are skipped.
-      // `from` skips the days before it altogether (the query itself still filters by time within that first day).
+      // `from` and `to` skip the days before and after them altogether (the query itself still filters by time within the first and last day).
       var old = params.old === 'true';
       var files = fs.readdirSync (DATA).sort ();
       var days = dale.fil (old ? files : files.reverse (), undefined, function (file) {
          var day = (file.match (/^(\d{4}-\d{2}-\d{2})\.sqlite$/) || []) [1];
-         if (! day || (params.from !== undefined && day < params.from)) return;
+         if (! day || (params.from !== undefined && day < params.from) || (params.to !== undefined && day > params.to)) return;
          if (params.day === undefined || (old ? day >= params.day : day <= params.day)) return day;
       });
 
@@ -683,7 +684,8 @@ cicek.apres = function (rs) {
    cicek.Apres (rs);
 }
 
-var server = cicek.listen ({port: CONFIG.port}, dale.go (routes, function (route) {
+// Only reachable from this machine, unless the config sets `host` (e.g. `host 0.0.0.0` to listen on every interface).
+var server = cicek.listen ({port: CONFIG.port, host: CONFIG.host || '127.0.0.1'}, dale.go (routes, function (route) {
    var fn = route [2];
    route [2] = async function (rq, rs) {
       try {
@@ -699,8 +701,3 @@ var server = cicek.listen ({port: CONFIG.port}, dale.go (routes, function (route
 
 // Node cuts off requests that take over 5 minutes to arrive by default, which would kill long-running log streams. headersTimeout still guards against slow headers.
 if (server) server.requestTimeout = 0;
-
-// cicek's clientError listener only logs, and with a listener Node no longer destroys the socket itself. Without this, a client that goes away mid-body leaves the socket open, and the request never closes.
-if (server) server.on ('clientError', function (error, socket) {
-   socket.destroy ();
-});

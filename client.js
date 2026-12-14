@@ -30,17 +30,68 @@ var jsonPath = function (field) {
    }).join (''));
 }
 
-// Turns one search term (`word`, `"two words"`, `field:value`, `tag:value`) into a SQL condition.
+// Splits the value of `field:a,b` into the values it matches. A comma inside quotes, or a doubled comma (`a,,b`), is a literal comma.
+// Each value comes with whether it was quoted whole (`"a"`), which makes it an exact match. Empty values are dropped, except `""`.
+var splitValues = function (text) {
+   var values = [''], inQuotes = false;
+   for (var k = 0; k < text.length; k++) {
+      var char = text [k];
+      if (char === '"') inQuotes = ! inQuotes;
+      if (char === ',' && ! inQuotes) {
+         if (text [k + 1] === ',') k++;
+         else {
+            values.push ('');
+            continue;
+         }
+      }
+      values [values.length - 1] += char;
+   }
+   return dale.fil (values, undefined, function (value) {
+      var quoted = /^"[^"]*"$/.test (value);
+      value = value.replace (/"/g, '');
+      if (quoted || value !== '') return {value: value, exact: quoted};
+   });
+}
+
+// Turns one search term into a SQL condition:
+// - `word` or `"two words"`: the raw log contains it.
+// - `field:value` or `tag:value`: the field (or a tag) contains the value. `field:"value"` and `field=value` match the whole value exactly, and case-sensitively.
+//   `field="50"` matches both the number 50 and the text "50"; `flag=true` and `field=null` match JSON true and null.
+// - `field:a,b` (also with `=` and quotes): any of the values. `a,,b` is the value `a,b`.
+// - `field>N`, `field>=N`, `field<N`, `field<=N`: compares numbers when N is a number, text otherwise (`path>"/api"` always compares as text).
+// - `@has:field`: the log has the field (even if its value is null).
 var toCondition = function (term) {
-   var match = term.match (/^([\w.-]+):(.+)$/);
-   var field = match ? match [1] : undefined;
-   var value = (match ? match [2] : term).replace (/"/g, '');
+   var match = term.match (/^@has:([\w.-]+)$/);
+   if (match) return 'json_type (fields, ' + jsonPath (match [1]) + ') IS NOT NULL';
+   match = term.match (/^([\w.-]+)(:|=|>=|<=|>|<)(.+)$/);
+   var field = match ? match [1] : undefined, op = match ? match [2] : ':';
    var column = ! field ? 'raw' : (field === 'tag' ? 'value' : "json_extract (fields, " + jsonPath (field) + ")");
+   var wrap = function (condition) {
+      return field === 'tag' ? 'EXISTS (SELECT 1 FROM json_each (tags) WHERE ' + condition + ')' : condition;
+   }
    // Smart case: an all-lowercase term matches any case via LIKE (ASCII case-insensitive, and much faster than lower ()); any uppercase makes it case-sensitive.
-   var condition = value === value.toLowerCase ()
-      ? column + ' LIKE ' + quote ('%' + value.replace (/[\\%_]/g, '\\$&') + '%') + " ESCAPE '\\'"
-      : 'instr (' + column + ', ' + quote (value) + ') > 0';
-   return field === 'tag' ? 'EXISTS (SELECT 1 FROM json_each (tags) WHERE ' + condition + ')' : condition;
+   var contains = function (value) {
+      return value === value.toLowerCase ()
+         ? column + ' LIKE ' + quote ('%' + value.replace (/[\\%_]/g, '\\$&') + '%') + " ESCAPE '\\'"
+         : 'instr (' + column + ', ' + quote (value) + ') > 0';
+   }
+   // Text values compare as text; other values by their JSON (`fields -> path` gives 50 as '50', true as 'true').
+   var exact = function (value) {
+      if (field === 'tag') return 'value = ' + quote (value);
+      return '(' + column + ' = ' + quote (value) + ' OR (fields -> ' + jsonPath (field) + ') = ' + quote (value) + ')';
+   }
+   if (! field) return contains (term.replace (/"/g, ''));
+   if (op !== ':' && op !== '=') {
+      var value = match [3], number = /^-?\d+(\.\d+)?$/.test (value);
+      var types = number ? "IN ('integer', 'real')" : "= 'text'";
+      var typed = field === 'tag' ? 'type ' + types : 'json_type (fields, ' + jsonPath (field) + ') ' + types;
+      return wrap ('(' + typed + ' AND ' + column + ' ' + op + ' ' + (number ? value : quote (value.replace (/"/g, ''))) + ')');
+   }
+   var values = splitValues (match [3]);
+   if (! values.length) values = [{value: match [3].replace (/"/g, ''), exact: op === '='}];
+   return wrap ('(' + dale.go (values, function (v) {
+      return v.exact || op === '=' ? exact (v.value) : contains (v.value);
+   }).join (' OR ') + ')');
 }
 
 // Splits a query into its search terms and its directives:
@@ -48,6 +99,8 @@ var toCondition = function (term) {
 // - @ctx:N shows N logs on each side of each match, as neighbors in time within the same day.
 // - @old shows the oldest logs first.
 // - @last:N keeps only logs from the last N days; @lasty:N, @lastM:N, @lastd:N, @lasth:N, @lastm:N, @lasts:N count in years, months, days (same as @last:N), hours, minutes, seconds.
+// - @from:N and @to:N keep only logs from N days ago or later, and from N days ago or earlier, with the same units as @last: `@fromd:7 @tod:3` is from 7 to 3 days ago. @last:N is @from:N.
+// - @show:field,... shows only those fields of each log (nested ones too, as in @show:cpu.cores), in that order. Time and tags are always shown.
 // - Charts, one point per day:
 //   - @count: how many logs match.
 //   - @count:field: how many matching logs have each value of the field.
@@ -67,9 +120,17 @@ var parse = function (query) {
       var match = term.match (/^@ctx:(\d+)$/);
       if (match) return parsed.ctx = Number (match [1]);
       if (term === '@old') return parsed.old = true;
-      match = term.match (/^@last([yMdhms]?):(\d+)$/);
+      match = term.match (/^@(last|from|to)([yMdhms]?):(\d+)$/);
       if (match) {
-         if (! parsed.last) parsed.last = {unit: UNITS [match [1]] || 'day', n: Number (match [2])};
+         var key = match [1] === 'last' ? 'from' : match [1];
+         if (! parsed [key]) parsed [key] = {unit: UNITS [match [2]] || 'day', n: Number (match [3])};
+         return;
+      }
+      match = term.match (/^@show:([\w.-]+(?:,[\w.-]+)*)$/);
+      if (match) {
+         parsed.show = (parsed.show || []).concat (dale.fil (match [1].split (','), undefined, function (field) {
+            if (! inc (parsed.show || [], field)) return field;
+         }));
          return;
       }
       match = term.match (/^@(count|values)([yMdhms]?)$/) || term.match (/^@(count|sum|avg|min|max|values|p\d{1,3})([yMdhms]?):([\w.-]+)$/);
@@ -94,7 +155,7 @@ var parse = function (query) {
    return parsed;
 }
 
-// The start of the @last window, as an ISO date, counting back from `now` (a timestamp, fixed per query so that pages agree).
+// The start of the @last and @from window (or the end of the @to window), as an ISO date, counting back from `now` (a timestamp, fixed per query so that pages agree).
 var since = function (last, now) {
    var date = new Date (now);
    if (last.unit === 'year')   date.setUTCFullYear (date.getUTCFullYear () - last.n);
@@ -123,7 +184,8 @@ var toSQL = function (query, now) {
    var conditions = dale.go (groups, function (ors) {
       return ors.length > 1 ? '(' + ors.join (' OR ') + ')' : ors [0];
    });
-   if (parsed.last) conditions.push ('t >= ' + quote (since (parsed.last, now)));
+   if (parsed.from) conditions.push ('t >= ' + quote (since (parsed.from, now)));
+   if (parsed.to)   conditions.push ('t <= ' + quote (since (parsed.to, now)));
    // Charts return one row per bucket (per bucket and value for @count:field and @values:field), with n = how many logs went into it.
    // Buckets are prefixes of t (an ISO date): `2026`, `2026-11`, `2026-11-27`, `2026-11-27T10`, `2026-11-27T10:05`, `2026-11-27T10:05:03`.
    // Each day file is queried separately, so a year or month bucket comes back as one row per day: drawChart merges them.
@@ -421,12 +483,13 @@ B.mrespond ([
       // Charts always load everything, so they ignore @page.
       B.call (x, 'set', 'page', metric ? 1 : page.n);
       var skip = metric ? 0 : (page.n - 1) * PAGE;
-      // With @last, the server can skip whole day files that end before the window starts.
-      var from = parsed.last ? since (parsed.last, now).slice (0, 10) : undefined;
+      // With @last, @from and @to, the server can skip whole day files outside the window.
+      var from = parsed.from ? since (parsed.from, now).slice (0, 10) : undefined;
+      var to = parsed.to ? since (parsed.to, now).slice (0, 10) : undefined;
       var start = Date.now (), rows = [], pages = 0;
       B.call (x, 'set', 'status', {pending: true});
       var fetch = function (next) {
-         var url = '/log?limit=' + (metric ? 1000 : PAGE) + '&query=' + encodeURIComponent (sql) + (old ? '&old=true' : '') + (from ? '&from=' + from : '') + (skip ? '&skip=' + skip : '') + (next ? '&day=' + next.day + '&offset=' + next.offset : '');
+         var url = '/log?limit=' + (metric ? 1000 : PAGE) + '&query=' + encodeURIComponent (sql) + (old ? '&old=true' : '') + (from ? '&from=' + from : '') + (to ? '&to=' + to : '') + (skip ? '&skip=' + skip : '') + (next ? '&day=' + next.day + '&offset=' + next.offset : '');
          var request = c.ajax ('get', url, {}, '', function (error, rs) {
             if (inflight === request.xhr) inflight = undefined;
             if (token !== current) return;
@@ -449,6 +512,7 @@ B.mrespond ([
             }
             B.call (x, 'set', 'status', {ms: ms, count: rows.length, more: !! rs.body.next});
             B.call (x, 'rem', [], 'metric');
+            B.call (x, 'set', 'only', parsed.show);
             B.call (x, 'set', 'logs', rows);
             B.call (x, 'set', 'next', rs.body.next);
          });
@@ -736,6 +800,9 @@ views.main = function () {
          ]];
       }),
       B.view ([['error'], ['logs'], ['show', 'raw'], ['metric']], function (error, logs, showRaw, metric) {
+         // The fields of @show, set with the logs so that they change together.
+         var only = B.get ('only');
+         if (type (only) !== 'array') only = undefined;
          if (error) return ['pre', {class: 'dred f6'}, error];
          if (metric) return ['div'];
          if (! logs || ! logs.length) return ['div', {class: 'dgray'}, 'No results'];
@@ -762,8 +829,15 @@ views.main = function () {
             if (column === 'tags' && type (value) === 'string' && type (teishi.parse (value)) === 'array') value = teishi.parse (value);
             return ['td', {class: 'pa2 v-top'}, views.value (value)];
          }
+         // A field name reaches into nested objects and arrays as in queries: `cpu.cores`, `disks.1.free`.
+         var get = function (fields, field) {
+            return dale.acc (field.split ('.'), fields, function (value, key) {
+               if (type (value) === 'array' && /^[1-9]\d*$/.test (key)) return value [Number (key) - 1];
+               if (type (value) === 'object') return value [key];
+            });
+         }
          var row = function (log, k) {
-            var fieldColumns = dale.keys (fields [k]).sort (function (a, b) {
+            var fieldColumns = only || dale.keys (fields [k]).sort (function (a, b) {
                return a.toLowerCase ().localeCompare (b.toLowerCase ());
             });
             return ['table', {class: 'collapse mb2' + (k % 2 ? ' stripe' : '')}, [
@@ -775,7 +849,7 @@ views.main = function () {
                      return cell (column, log [column]);
                   }),
                   dale.go (fieldColumns, function (column) {
-                     return cell (undefined, fields [k] [column]);
+                     return cell (undefined, only ? get (fields [k], column) : fields [k] [column]);
                   }),
                   showRaw && hasRaw ? cell ('raw', log.raw) : '',
                ]],

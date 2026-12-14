@@ -52,6 +52,55 @@ Destek is portable and performant, because it's just a thin layer on top of sqli
 1. Data is stored as files. They can simply be copied from place to place, or deleted after a certain period.
 2. They can be queried very quickly (roughly, 1 second per GB of data).
 
+### Query language
+
+Terms are combined with AND. Any term can be mixed with any other. Most combinations make sense.
+
+- `word`: any log that matches `word`.
+- `word some`: any log that matches `word` and `some`.
+- `request`: any log that matches `request` or `REQUEST` or `Request`. All-lowercase matches any case; any uppercase letter makes it case-sensitive.
+- `field:value`: a field contains the value. Use dots for nested fields (`cpu.cores`) and numbers for array elements, counting from 1 (`disks.1.free`).
+- `tag:value`: a tag contains the value. Tags also take `=`, quotes and commas, like fields.
+- `field=value` or `field:"value"`: exact match, case-sensitive. `field="50"` matches both the number 50 and the text "50". Also works with `true` and `null`.
+- `field:a,b`: any of the values (also with `=`). `a,,b` or `"a,b"` is the literal value `a,b`.
+- `field>N`, `field>=N`, `field<N`, `field<=N`: compare as numbers when N is a number, as text otherwise (or when quoted: `ms>"100"`).
+- `@has:FIELD`: the log has the field, even if its value is null.
+- `@not TERM`: negate the next term.
+- `A @or B`: OR the terms on either side.
+- `@last:N`: only the last N days. `@lasty`, `@lastM`, `@lastd`, `@lasth`, `@lastm` and `@lasts` count in other units.
+- `@from:N`, `@to:N`: from N days ago, up to N days ago. They take the same units as `@last`: `@fromd:7 @tod:3`.
+- `@old`: oldest first.
+- `@ctx:N`: N neighboring logs on each side of each match.
+- `@show:FIELD,...`: show only those fields, in that order (nested ones too: `@show:cpu.cores`). Time and tags are always shown.
+- `@page:N`: Nth page of results.
+- Charts (one point per day by default):
+  - `@count` and `@count:FIELD`
+  - `@sum:FIELD`, `@avg:FIELD`, `@min:FIELD`, `@max:FIELD`
+  - `@pN:FIELD` (percentile, e.g. `@p95:ms`)
+  - `@values` and `@values:FIELD`
+  - Add `y`, `M`, `d`, `h`, `m` or `s` to change the bucket size: `@counth`, `@p99m:ms`.
+  - `@group:FIELD`: one series per value of the field.
+- A query starting with `SELECT` or `WITH` runs as raw SQL.
+
+### Examples
+
+- `tag:nginx code>=500 @lasth:1`: server errors in the last hour.
+- `tag:nginx code=404,410 @show:path,ip`: missing pages, and who asked for them.
+- `timeout @ctx:5`: every timeout, with the 5 logs before and after it.
+- `tag:api @not @has:user`: API requests without a user.
+- `tag:deploy @fromd:14 @tod:7`: deploys from the week before last.
+- `@values:ip @last:1`: how many distinct IPs showed up today, and which ones.
+
+Filters and charts combine: the chart is drawn over the logs that match.
+
+- `path:login code=401 @counth`: failed logins per hour.
+- `tag:nginx @count:code @last:7`: responses per status code, per day, over the last week.
+- `tag:nginx code>=500 @counth @group:path`: server errors per hour, stacked by path.
+- `fn:checkout ms>1000 @countd @last:30`: slow checkouts per day, over the last month.
+- `tag:nginx path:/api @sumd:bytes`: bytes served by the API per day.
+- `tag:api @not @has:user @avgh:ms`: average response time per hour of requests without a user.
+- `@p95h:ms @group:fn @last:1`: 95th percentile of `ms` per hour, one line per `fn`, over the last day.
+
 ## Sequence
 
 sequence ...
@@ -67,7 +116,6 @@ TODO:
    - system call
 - saved query
 - queue
-- explain query language: @or, @ctx:N, @count:FIELD, @avg:FIELD, @min:FIELD, @max:FIELD, @values:FIELD, h/m/s/M/y suffix to most metric operations, @old, @page:N, @not, @last:N, @pN:field
 - explain that logs are deduplicated, expected to have dates or distinguishing features.
 - enrich logs on the POST (with tags or fields)
 - autodecode .tar.gz files
