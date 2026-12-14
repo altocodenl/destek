@@ -35,15 +35,24 @@ Destek is concerned with this "third class" data. There is already a vast amount
 Let's now see how each of the ten typical use cases could work in destek:
 
 1. Log requests and responses: the application server makes a background call to destek for every request/response.
+   Slowest endpoints today: `@p95h:ms @group:path @last:1`
 2. Log application errors: same as #1.
+   Errors per hour, by function: `level=error @counth @group:fn`
 3. Log login/signup failures: same as #1.
+   Failed logins per hour: `path:login code=401 @counth`
 4. Log deploys, service starts and shutdowns: same as #1, except that deploys can be reported by whatever CI/script is deploying.
+   What happened last week: `tag:deploy,start,stop @lastd:7`
 5. Periodically send system log files to destek through curl calls. Destek can automatically deduplicate them.
+   Failed SSH logins per hour: `sshd "Failed password" @counth`
 6. Use destek's queue HTTP endpoints to work with queues.
 7. Set up a destek sequence that makes HTTP calls to your service every minute, with your service reporting health and CPU/memory/disk usage.
+   Peak CPU per hour today: `tag:health @maxh:cpu @last:1`
 8. Set up a destek sequence that periodically checks for the absence of signups and payments, expressed as a count over logs.
+   The count it checks: `tag:signup,payment @lasth:6`
 9. Same as #8, but for backups. The script or service that performs backups simply needs to send a log to destek when a backup has been done (or failed).
+   Failed backups this week: `tag:backup @not ok=true @lastd:7`
 10. Set up a destek sequence that periodically aggregates data into a single log that gets added to destek, and that then deletes the old disaggregated data.
+   The aggregate it stores: `tag:nginx @countd:code @lastd:1`
 
 ### What about performance and portability?
 
