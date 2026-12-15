@@ -2,6 +2,10 @@
 
 One place for logs, metrics, events and queues.
 
+## Try it (browser version)
+
+https://altocode--code.app.hivibey.com/f/destek/destek.html
+
 ## Why destek?
 
 Applications usually store data in two main ways: files and databases. In addition, there's a third class of application data, usually treated with less care and thought, which are logs, metrics, events and queues. This data is generated when the application is running, and is essential to detect and fix issues of all kinds. Some of this third class data also needs to warn humans (or agents) when they happen, so they can go take a look.
@@ -63,7 +67,7 @@ Destek is portable and performant, because it's just a thin layer on top of sqli
 
 ### Without a server
 
-`destek.html` is destek running entirely in your browser, for quick log analysis: open it (straight from disk works), click `+ add` to load log files, and query them. Nothing is uploaded anywhere: the logs live in memory, in SQLite compiled to WebAssembly, and go away when you close the tab. It loads SQLite and its libraries from a CDN (pinned to their versions and checked against their hashes), so it only needs `client.js` beside it and a connection to open; your logs never leave the browser.
+`destek.html` is destek running entirely in your browser, for quick log analysis: open it (straight from disk works, or use the hosted version at https://altocode--code.app.hivibey.com/f/destek/destek.html), click `+ add` to load log files, and query them. Nothing is uploaded anywhere: the logs live in memory, in SQLite compiled to WebAssembly, and go away when you close the tab. It loads SQLite and its libraries from a CDN (pinned to their versions and checked against their hashes), so it only needs `client.js` beside it and a connection to open; your logs never leave the browser.
 
 It runs the same client, query language and log parsing as the server, but on a single thread, so it suits files of up to a few hundred MB.
 
