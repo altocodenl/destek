@@ -1,0 +1,434 @@
+<!DOCTYPE HTML>
+<html>
+<head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="utf-8">
+<title>destek</title>
+<!-- Libraries come from a CDN, pinned and checked against their hashes, so this page only needs client.js beside it. -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/tachyons@4.12.0/css/tachyons.min.css" integrity="sha384-HdwWLX4dk/rVys8SnenrDE/uk3Zk5VD9sqBD3/B4cWKBnmmaQ79BQgFXMHlJbVyQ" crossorigin="anonymous">
+</head>
+<body>
+<script src="https://cdn.jsdelivr.net/npm/gotob@2.3.2/gotoB.min.js" integrity="sha384-/FFmwGz0dKwQfks0VU8/Zj3/rQTgH4I+La7pY8uuwc+q3CeamfFwvyXnYrHAAk4b" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.js" integrity="sha384-dug+JxfBvklEQdJ4AYuBBAIScUz0bVN73xpy273gcAwHjb3qI0fXmuYNaNfdyYJG" crossorigin="anonymous"></script>
+
+<!-- *** LOCAL SERVER: WORKER *** -->
+
+<!--
+   destek without a server: the logs live in in-memory SQLite databases (sql.js), one per day like the server's files, and go away when the tab closes.
+   The databases live in this worker, so parsing, storing and queries never block the page. The page starts it below, from sql.js followed by this script.
+   It isn't run here: the type isn't JavaScript, so the browser only keeps its text. It doesn't have dale or teishi (gotoB needs a page), so it's plain JavaScript.
+   The parsing and storing below mirror server.js: keep them in step.
+-->
+<script type="text/x-worker" id="worker">
+
+// *** PARSING (as in server.js) ***
+
+// teishi.type, for the values JSON can hold.
+var type = function (value) {
+   if (value === null) return 'null';
+   if (Array.isArray (value)) return 'array';
+   if (typeof value === 'number') return Number.isInteger (value) ? 'integer' : 'float';
+   return typeof value;
+}
+
+var isData = function (value) {
+   return ['integer', 'float', 'string'].includes (type (value));
+}
+
+var now = function () {
+   return new Date ().toISOString ();
+}
+
+var fourdata = function (value) {
+   if (isData (value)) return true;
+   if (type (value) === 'array')  return value.every (fourdata);
+   if (type (value) === 'object') return Object.values (value).every (fourdata);
+   return false;
+}
+
+// fourdata has no null or booleans, so incoming null becomes 'null' and true/false become 'true'/'false'.
+var denull = function (value) {
+   if (value === null || type (value) === 'boolean') return String (value);
+   if (type (value) === 'array')  return value.map (denull);
+   if (type (value) === 'object') return Object.fromEntries (Object.entries (value).map (function (entry) {return [entry [0], denull (entry [1])]}));
+   return value;
+}
+
+var validTags = function (tags) {
+   if (type (tags) !== 'array' || new Set (tags).size !== tags.length) return false;
+   return tags.every (isData);
+}
+
+var nginx = /^(\S+) \S+ (\S+) \[(\d{2})\/(\w{3})\/(\d{4}):(\d{2}:\d{2}:\d{2}) ([+-]\d{4})\] "([^"]*)" (\d{3}) (\d+|-) "([^"]*)" "([^"]*)"/;
+
+var isoDate = /(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:?\d{2})?/;
+
+var toISO = function (text) {
+   var date = new Date (text);
+   return isNaN (date) ? undefined : date.toISOString ();
+}
+
+var dash = function (value) {
+   return value === '-' ? undefined : value;
+}
+
+var parseLine = function (line) {
+   if (line.trim () [0] === '{') {
+      try {
+         var json = denull (JSON.parse (line));
+         if (type (json) === 'object' && fourdata (json)) return {... parseEntry (json), raw: line};
+      }
+      catch (error) {}
+   }
+   var match = line.match (nginx);
+   if (match) {
+      var request = match [8].match (/^(\S+) (\S+) (\S+)$/);
+      return {
+         t: toISO (match [3] + ' ' + match [4] + ' ' + match [5] + ' ' + match [6] + ' ' + match [7]) || now (),
+         tags: ['nginx'],
+         fields: {
+            bytes: match [10] === '-' ? undefined : Number (match [10]),
+            code: Number (match [9]),
+            ip: match [1],
+            method: request ? request [1] : undefined,
+            path: request ? request [2] : undefined,
+            protocol: request ? request [3] : undefined,
+            referer: dash (match [11]),
+            request: request ? undefined : match [8],
+            ua: dash (match [12]),
+            user: dash (match [2]),
+         },
+         raw: line
+      };
+   }
+   match = line.match (isoDate);
+   return {t: (match && toISO (match [1] + 'T' + match [2] + (match [3] || 'Z'))) || now (), tags: [], fields: {}, raw: line};
+}
+
+var parseEntry = function (entry) {
+   if (type (entry) === 'string') return parseLine (entry);
+   var t = now (), tags = [], fields = {... entry};
+   if (type (entry.t) === 'string' && ! isNaN (new Date (entry.t))) {
+      t = new Date (entry.t).toISOString ();
+      delete fields.t;
+   }
+   if (validTags (entry.tags)) {
+      tags = entry.tags;
+      delete fields.tags;
+   }
+   return {t: t, tags: tags, fields: fields, raw: JSON.stringify (entry)};
+}
+
+var lines = function (text) {
+   return text.split (/\r?\n/).filter (function (line) {return line.trim ()});
+}
+
+// *** DB ***
+
+var SQL;
+
+// One database per day, each with the server's log table and the `logs` view its reader threads query (with the day as a column).
+var dbs = {};
+
+var db = function (day) {
+   if (dbs [day]) return dbs [day];
+   dbs [day] = new SQL.Database ();
+   dbs [day].run ('CREATE TABLE log (id INTEGER PRIMARY KEY, t TEXT NOT NULL, tags TEXT NOT NULL, fields TEXT NOT NULL, raw TEXT NOT NULL)');
+   dbs [day].run ("CREATE VIEW logs AS SELECT '" + day + "' AS day, * FROM log");
+   return dbs [day];
+}
+
+// Lines are deduplicated on raw, like the server does with seen.sqlite. Nothing is ever rotated here, so a 53-bit hash (cyrb53) of each line is enough to remember it.
+var seen = new Set ();
+
+var hash = function (text) {
+   var h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+   for (var k = 0; k < text.length; k++) {
+      var ch = text.charCodeAt (k);
+      h1 = Math.imul (h1 ^ ch, 2654435761);
+      h2 = Math.imul (h2 ^ ch, 1597334677);
+   }
+   h1 = Math.imul (h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul (h2 ^ (h2 >>> 13), 3266489909);
+   h2 = Math.imul (h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul (h1 ^ (h1 >>> 13), 3266489909);
+   return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+}
+
+// Stores parsed entries, skipping those marked `dedup` whose raw was stored before. Returns {count, duplicates}.
+var store = function (entries) {
+   var days = {}, duplicates = 0;
+   entries.forEach (function (entry) {
+      if (entry.dedup) {
+         var h = hash (entry.raw);
+         if (seen.has (h)) return duplicates++;
+         seen.add (h);
+      }
+      var day = entry.t.slice (0, 10);
+      (days [day] = days [day] || []).push (entry);
+   });
+   Object.entries (days).forEach (function (pair) {
+      var d = db (pair [0]), insert = d.prepare ('INSERT INTO log (t, tags, fields, raw) VALUES (?, ?, ?, ?)');
+      d.run ('BEGIN');
+      pair [1].forEach (function (entry) {
+         insert.run ([entry.t, JSON.stringify (entry.tags), JSON.stringify (entry.fields), entry.raw]);
+      });
+      d.run ('COMMIT');
+      insert.free ();
+   });
+   return {count: entries.length - duplicates, duplicates: duplicates};
+}
+
+// Rows of a query in one day, as objects. raw is dropped unless asked for, as the reader threads do.
+var all = function (day, sql, params, raw) {
+   var statement = db (day).prepare (sql), rows = [];
+   try {
+      statement.bind (params);
+      while (statement.step ()) {
+         var row = statement.getAsObject ();
+         if (! raw) delete row.raw;
+         rows.push (row);
+      }
+   }
+   finally {
+      statement.free ();
+   }
+   return rows;
+}
+
+// *** QUERIES (as in server.js, one day after another instead of in reader threads) ***
+
+// Pages through days in order. `next` says where the following page starts, as on the server.
+var search = function (days, query, limit, startDay, offset, raw) {
+   var rows = [];
+   for (var k = 0; k < days.length; k++) {
+      var day = days [k], skip = day === startDay ? offset : 0, need = limit - rows.length;
+      var found = all (day, 'SELECT * FROM (' + query + ') LIMIT ? OFFSET ?', [need + 1, skip], raw);
+      rows = rows.concat (found.slice (0, need));
+      if (found.length > need) return {rows: rows, next: {day: day, offset: skip + need}};
+      if (rows.length === limit && days [k + 1]) return {rows: rows, next: {day: days [k + 1], offset: 0}};
+   }
+   return {rows: rows};
+}
+
+var count = function (days, query) {
+   return days.reduce (function (total, day) {
+      return total + all (day, 'SELECT COUNT (*) AS n FROM (' + query + ')', []) [0].n;
+   }, 0);
+}
+
+// SQLite's order for the values a sort key can take: NULL, then numbers, then text.
+var compare = function (a, b) {
+   var rank = function (v) {return v === null || v === undefined ? 0 : (type (v) === 'string' ? 2 : 1)};
+   if (rank (a) !== rank (b)) return rank (a) - rank (b);
+   return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+// For @sort: each day's top rows, merged.
+var sorted = function (days, query, limit, raw, desc) {
+   var rows = [];
+   days.forEach (function (day) {
+      rows = rows.concat (all (day, 'SELECT * FROM (' + query + ') LIMIT ?', [limit + 1], raw));
+   });
+   var sign = desc ? -1 : 1;
+   rows.sort (function (a, b) {
+      if ((a.sort === null) !== (b.sort === null)) return a.sort === null ? 1 : -1;
+      return sign * (compare (a.sort, b.sort) || compare (a.t, b.t) || a.id - b.id);
+   });
+   var next = rows.length > limit || undefined;
+   rows = rows.slice (0, limit);
+   rows.forEach (function (row) {delete row.sort});
+   return {rows: rows, next: next};
+}
+
+// The checks of server.js's logParams, over the days held in memory.
+var logParams = function (params) {
+   var query = params.query;
+   if (type (query) !== 'string' || query.length === 0 || query.length > 8192) return {error: 'query must be a SQL string of up to 8192 characters'};
+   var old = params.old === 'true';
+   var days = Object.keys (dbs).sort ();
+   if (! old) days.reverse ();
+   return {query: query, days: days.filter (function (day) {
+      if ((params.from !== undefined && day < params.from) || (params.to !== undefined && day > params.to)) return false;
+      return params.day === undefined || (old ? day >= params.day : day <= params.day);
+   })};
+}
+
+// *** ROUTES ***
+
+var routes = {
+   '/log': function (params) {
+      var w = logParams (params);
+      if (w.error) return {code: 400, body: {error: w.error}};
+      var limit = params.limit === undefined ? 100 : Number (params.limit);
+      var offset = params.offset === undefined ? 0 : Number (params.offset);
+      var skip = params.skip === undefined ? 0 : Number (params.skip);
+      var raw = params.raw === '1';
+      var result = params.sort
+         ? sorted (w.days, w.query, skip + limit, raw, params.sort === 'desc')
+         : search (w.days, w.query, skip + limit, params.day, offset, raw);
+      return {code: 200, body: {rows: result.rows.slice (skip), next: result.next}};
+   },
+   '/log/count': function (params) {
+      var w = logParams (params);
+      if (w.error) return {code: 400, body: {error: w.error}};
+      return {code: 200, body: {total: count (w.days, w.query)}};
+   },
+};
+
+// A file from + add is read as a stream and stored as it arrives, line by line and deduplicated, as the server does with a text body.
+var add = function (file) {
+   var count = 0, duplicates = 0, tail = '';
+   var flush = function (text) {
+      var entries = lines (text).map (function (line) {
+         return {... parseLine (line), dedup: true};
+      });
+      if (! entries.length) return;
+      var result = store (entries);
+      count += result.count;
+      duplicates += result.duplicates;
+   }
+   var reader = file.stream ().pipeThrough (new TextDecoderStream ()).getReader ();
+   var read = function () {
+      return reader.read ().then (function (chunk) {
+         if (chunk.done) {
+            flush (tail);
+            if (count === 0 && duplicates === 0) return {code: 400, body: {error: 'No entries'}};
+            return {code: 200, body: {count: count, duplicates: duplicates}};
+         }
+         var text = tail + chunk.value, cut = text.lastIndexOf ('\n');
+         tail = text.slice (cut + 1);
+         if (cut !== -1) flush (text.slice (0, cut));
+         return read ();
+      });
+   }
+   return read ().catch (function (error) {
+      return {code: 500, body: {error: error.message, count: count, duplicates: duplicates}};
+   });
+}
+
+// *** MESSAGES ***
+
+// Queries wait in a queue that's run a job at a time: a query the page cancels (because the query changed) before it starts is dropped from it.
+// Messages that arrive while a query runs are only read after it ends, so a query that has started always runs to the end.
+var queue = [], draining = false;
+
+var drain = function () {
+   draining = false;
+   var job = queue.shift ();
+   if (! job) return;
+   try {
+      var result = routes [job.path] (job.params);
+   }
+   catch (error) {
+      var result = {code: 400, body: {error: error.message}};
+   }
+   postMessage ({id: job.id, ... result});
+   schedule ();
+}
+
+var schedule = function () {
+   if (draining || ! queue.length) return;
+   draining = true;
+   setTimeout (drain);
+}
+
+var ready = initSqlJs ().then (function (sql) {SQL = sql});
+
+onmessage = function (event) {
+   var message = event.data;
+   if (message.cancel) return queue = queue.filter (function (job) {return job.id !== message.cancel});
+   ready.then (function () {
+      if (message.file) return add (message.file).then (function (result) {postMessage ({id: message.id, ... result})});
+      queue.push (message);
+      schedule ();
+   });
+}
+
+</script>
+
+<!-- *** LOCAL SERVER: PAGE *** -->
+
+<script>
+// client.js talks to the server through c.ajax (GET /log, GET /log/count) and fetch (POST /log, for + add). Both are replaced here, before client.js loads, so client.js runs unchanged, and they ask the worker instead.
+
+(function () {
+
+   var inc = teishi.inc;
+
+   // SQLite (sql.js) is pinned and checked against its hash. The wasm is inlined in this build: a worker started from a page opened as a file can't fetch a separate .wasm.
+   // The page fetches it (importScripts in the worker can't check a hash) and starts the worker from sql.js followed by the worker script, as a blob.
+   var SQLJS = 'https://cdn.jsdelivr.net/npm/sql.js@1.17.0/dist/sql-wasm-inline.js';
+   var INTEGRITY = 'sha384-OljHcP0i7JZblr8/+WpjR7NiAk/u2ZyOHliVlKcXZVzeIiLQ0AwFF60G0HDV2EQv';
+
+   var worker, nextId = 0, waiting = {};
+
+   var ready = fetch (SQLJS, {integrity: INTEGRITY}).then (function (response) {
+      if (! response.ok) throw new Error ();
+      return response.text ();
+   }).then (function (sqljs) {
+      var source = sqljs + '\n' + document.getElementById ('worker').textContent;
+      worker = new Worker (URL.createObjectURL (new Blob ([source], {type: 'text/javascript'})));
+      worker.onmessage = function (event) {
+         var cb = waiting [event.data.id];
+         delete waiting [event.data.id];
+         if (cb) cb (event.data);
+      }
+      // A worker that fails (e.g. it runs out of memory) fails every request still waiting.
+      worker.onerror = function (event) {
+         var message = event.message || 'The worker failed';
+         for (var id in waiting) waiting [id] ({code: 500, body: {error: message}});
+         waiting = {};
+      }
+   }).catch (function () {
+      throw new Error ('Could not load SQLite from cdn.jsdelivr.net: destek.html needs a connection to open');
+   });
+   ready.catch (function () {});
+
+   // Sends a message to the worker; cb gets {code, body}. Returns the message's id.
+   var ask = function (message, cb) {
+      var id = message.id = ++nextId;
+      ready.then (function () {
+         waiting [id] = cb;
+         worker.postMessage (message);
+      }, function (error) {
+         cb ({code: 500, body: {error: error.message}});
+      });
+      return id;
+   }
+
+   // c.ajax for /log and /log/count: same callback shapes as cocholate's (rs.body, rs.xhr.responseText; error.status, error.responseText).
+   // Its xhr's abort drops the reply, and the query too if the worker hasn't started it.
+   var ajax = c.ajax;
+   c.ajax = function (method, path, headers, body, callback) {
+      var url = new URL (path, 'http://local');
+      if (method.toLowerCase () !== 'get' || ! inc (['/log', '/log/count'], url.pathname)) return ajax.apply (c, arguments);
+      var xhr = {aborted: false, abort: function () {
+         xhr.aborted = true;
+         delete waiting [id];
+         if (worker) worker.postMessage ({cancel: id});
+      }};
+      var id = ask ({path: url.pathname, params: Object.fromEntries (url.searchParams)}, function (result) {
+         if (xhr.aborted) return;
+         xhr.status = result.code;
+         xhr.responseText = JSON.stringify (result.body);
+         if (result.code !== 200) return callback (xhr);
+         callback (null, {xhr: xhr, headers: {'content-type': 'application/json'}, body: result.body});
+      });
+      return {headers: headers, body: body, xhr: xhr};
+   }
+
+   // + add posts a file to /log: the worker reads and stores it.
+   var nativeFetch = window.fetch;
+   window.fetch = function (path, options) {
+      if (path !== '/log' || ! options || (options.method || '').toUpperCase () !== 'POST') return nativeFetch.apply (window, arguments);
+      return new Promise (function (resolve) {
+         ask ({file: options.body instanceof Blob ? options.body : new Blob ([options.body])}, function (result) {
+            resolve (new Response (JSON.stringify (result.body), {status: result.code, headers: {'content-type': 'application/json'}}));
+         });
+      });
+   }
+
+}) ();
+</script>
+<script src="client.js"></script>
+</body>
+</html>

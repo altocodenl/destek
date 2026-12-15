@@ -51,7 +51,11 @@ if (! isMainThread) {
          return parentPort.postMessage ({closed: true});
       }
       try {
+         // A count job only returns how many rows the query has in that day: [{n}].
+         if (message.count) return parentPort.postMessage ({rows: reader (message.day).prepare ('SELECT COUNT (*) AS n FROM (' + message.query + ')').all ()});
          var rows = reader (message.day).prepare ('SELECT * FROM (' + message.query + ') LIMIT ? OFFSET ?').all (message.limit, message.skip);
+         // raw is dropped here unless asked for, so it isn't copied to the main thread or sent to the client.
+         if (! message.raw) rows.forEach (function (row) {delete row.raw});
          parentPort.postMessage ({rows: rows});
       }
       catch (error) {
@@ -403,15 +407,28 @@ var pump = function () {
    dale.go (pool.threads, function (thread) {
       if (thread.job || ! pool.queue.length) return;
       thread.job = pool.queue.shift ();
-      thread.worker.postMessage ({day: thread.job.day, query: thread.job.query, limit: thread.job.limit, skip: thread.job.skip});
+      thread.worker.postMessage ({day: thread.job.day, query: thread.job.query, limit: thread.job.limit, skip: thread.job.skip, raw: thread.job.raw, count: thread.job.count});
    });
    stopWhenIdle ();
 }
 
+var startPool = function () {
+   if (! pool.threads.length) dale.go (dale.times (os.availableParallelism ()), function (n) {spawn (n - 1)});
+}
+
+// Cancels jobs: queued ones are dropped, and running ones are killed if `kill` is true (client went away).
+var drop = function (jobs, kill) {
+   dale.go (jobs, function (job) {job.cancelled = true});
+   pool.queue = dale.fil (pool.queue, undefined, function (job) {if (! job.cancelled) return job});
+   if (kill) dale.go (pool.threads, function (thread) {
+      if (thread.job && thread.job.cancelled) thread.worker.terminate ();
+   });
+}
+
 // Searches days (in the order given) in parallel, but assembles rows strictly in that order, so results and `next` match a sequential scan.
 // Returns a cancel function: queued days are dropped, and days already running are killed if `kill` is true (client went away).
-var search = function (days, query, limit, startDay, offset, done) {
-   if (! pool.threads.length) dale.go (dale.times (os.availableParallelism ()), function (n) {spawn (n - 1)});
+var search = function (days, query, limit, startDay, offset, raw, done) {
+   startPool ();
 
    var results = [], jobs = [], dispatched = 0, walked = 0, rows = [], next, finished = false;
    var skipFor = function (day) {return day === startDay ? offset : 0};
@@ -424,11 +441,7 @@ var search = function (days, query, limit, startDay, offset, done) {
 
    var cancel = function (kill) {
       finished = true;
-      dale.go (jobs, function (job) {job.cancelled = true});
-      pool.queue = dale.fil (pool.queue, undefined, function (job) {if (! job.cancelled) return job});
-      if (kill) dale.go (pool.threads, function (thread) {
-         if (thread.job && thread.job.cancelled) thread.worker.terminate ();
-      });
+      drop (jobs, kill);
    }
 
    var advance = function () {
@@ -451,7 +464,7 @@ var search = function (days, query, limit, startDay, offset, done) {
       // Days in flight start at 1 and double with each day walked, up to one per thread: queries satisfied by the newest day don't pay for scanning older ones.
       var window = Math.min (pool.threads.length, Math.pow (2, walked));
       while (dispatched < days.length && dispatched - walked < window) (function (k) {
-         var job = {day: days [k], query: query, limit: limit + 1, skip: skipFor (days [k]), cb: function (error, found) {
+         var job = {day: days [k], query: query, limit: limit + 1, skip: skipFor (days [k]), raw: raw, cb: function (error, found) {
             results [k] = error ? {error: error} : {rows: found};
             advance ();
          }};
@@ -463,6 +476,88 @@ var search = function (days, query, limit, startDay, offset, done) {
 
    advance ();
    return cancel;
+}
+
+// Counts the rows of query over every day, in parallel: unlike search, it can't stop early, so it reads the whole window.
+// Returns a cancel function, like search.
+var count = function (days, query, done) {
+   if (! days.length) return done (null, 0), function () {};
+   startPool ();
+   var total = 0, left = days.length, finished = false;
+   var jobs = dale.go (days, function (day) {
+      return {day: day, query: query, count: true, cb: function (error, rows) {
+         if (finished) return;
+         if (error) return cancel (false), done (error);
+         total += rows [0].n;
+         if (--left === 0) finished = true, done (null, total);
+      }};
+   });
+   var cancel = function (kill) {
+      finished = true;
+      drop (jobs, kill);
+   }
+   pool.queue = pool.queue.concat (jobs);
+   pump ();
+   return cancel;
+}
+
+// SQLite's order for the values a sort key can take (json_extract gives NULL, a number or text): NULL, then numbers, then text.
+var compare = function (a, b) {
+   var rank = function (v) {return v === null || v === undefined ? 0 : (type (v) === 'string' ? 2 : 1)};
+   if (rank (a) !== rank (b)) return rank (a) - rank (b);
+   return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+// For @sort: the top `limit` rows by their `sort` column over every day. Each day returns its own top rows (already sorted by its query), and they're merged here, because the largest values can be on any day.
+// So unlike search, it reads every day in the window. Logs without the field go last; ties go by time, in the same direction. `next` is true when there are more rows: pages go by skip, not by day.
+var sorted = function (days, query, limit, raw, desc, done) {
+   if (! days.length) return done (null, []), function () {};
+   startPool ();
+   var rows = [], left = days.length, finished = false;
+   var jobs = dale.go (days, function (day) {
+      return {day: day, query: query, limit: limit + 1, skip: 0, raw: raw, cb: function (error, found) {
+         if (finished) return;
+         if (error) return cancel (false), done (error);
+         rows = rows.concat (found);
+         if (--left) return;
+         finished = true;
+         var sign = desc ? -1 : 1;
+         rows.sort (function (a, b) {
+            if ((a.sort === null) !== (b.sort === null)) return a.sort === null ? 1 : -1;
+            return sign * (compare (a.sort, b.sort) || compare (a.t, b.t) || a.id - b.id);
+         });
+         var next = rows.length > limit || undefined;
+         rows = rows.slice (0, limit);
+         // The sort key is in fields already; it was only selected so the days could be merged.
+         dale.go (rows, function (row) {delete row.sort});
+         done (null, rows, next);
+      }};
+   });
+   var cancel = function (kill) {
+      finished = true;
+      drop (jobs, kill);
+   }
+   pool.queue = pool.queue.concat (jobs);
+   pump ();
+   return cancel;
+}
+
+// Checks the parameters shared by /log and /log/count and lists the days to read, in order: {error} or {query, days}.
+// Days go newest first, or oldest first with old=true. `day` (from a previous page's `next`) is where to resume, so the days before it in that order are skipped.
+// `from` and `to` skip the days before and after them altogether (the query itself still filters by time within the first and last day).
+var logParams = function (params) {
+   var query = params.query;
+   if (type (query) !== 'string' || query.length === 0 || query.length > 8192) return {error: 'query must be a SQL string of up to 8192 characters'};
+   if (params.day !== undefined && ! /^\d{4}-\d{2}-\d{2}$/.test (params.day)) return {error: 'day must be YYYY-MM-DD'};
+   if (params.from !== undefined && ! /^\d{4}-\d{2}-\d{2}$/.test (params.from)) return {error: 'from must be YYYY-MM-DD'};
+   if (params.to !== undefined && ! /^\d{4}-\d{2}-\d{2}$/.test (params.to)) return {error: 'to must be YYYY-MM-DD'};
+   var old = params.old === 'true';
+   var files = fs.readdirSync (DATA).sort ();
+   return {query: query, days: dale.fil (old ? files : files.reverse (), undefined, function (file) {
+      var day = (file.match (/^(\d{4}-\d{2}-\d{2})\.sqlite$/) || []) [1];
+      if (! day || (params.from !== undefined && day < params.from) || (params.to !== undefined && day > params.to)) return;
+      if (params.day === undefined || (old ? day >= params.day : day <= params.day)) return day;
+   })};
 }
 
 // *** ROUTES ***
@@ -514,36 +609,43 @@ var routes = [
 
    ['get', '/log', function (rq, rs) {
       var params = rq.data.query || {};
-      var query = params.query;
-      if (type (query) !== 'string' || query.length === 0 || query.length > 8192) return reply (rs, 400, {error: 'query must be a SQL string of up to 8192 characters'});
+      var w = logParams (params);
+      if (w.error) return reply (rs, 400, {error: w.error});
 
       var limit = params.limit === undefined ? 100 : Number (params.limit);
       if (! Number.isInteger (limit) || limit < 1 || limit > 1000) return reply (rs, 400, {error: 'limit must be an integer between 1 and 1000'});
       var offset = params.offset === undefined ? 0 : Number (params.offset);
       if (! Number.isInteger (offset) || offset < 0) return reply (rs, 400, {error: 'offset must be a non-negative integer'});
-      if (params.day !== undefined && ! /^\d{4}-\d{2}-\d{2}$/.test (params.day)) return reply (rs, 400, {error: 'day must be YYYY-MM-DD'});
-      if (params.from !== undefined && ! /^\d{4}-\d{2}-\d{2}$/.test (params.from)) return reply (rs, 400, {error: 'from must be YYYY-MM-DD'});
-      if (params.to !== undefined && ! /^\d{4}-\d{2}-\d{2}$/.test (params.to)) return reply (rs, 400, {error: 'to must be YYYY-MM-DD'});
       // skip drops that many rows first (for @page:N), so the search collects skip + limit rows and returns the last `limit` of them.
       var skip = params.skip === undefined ? 0 : Number (params.skip);
       if (! Number.isInteger (skip) || skip < 0 || skip > 100000) return reply (rs, 400, {error: 'skip must be an integer between 0 and 100000'});
+      // Rows come without raw unless raw=1: it's usually the largest column and the client only shows it on request.
+      var raw = params.raw === '1';
+      // sort=desc or sort=asc (from @sort:field): the query selects a `sort` column and orders by it, and the days are merged by it.
+      if (params.sort !== undefined && params.sort !== 'asc' && params.sort !== 'desc') return reply (rs, 400, {error: 'sort must be asc or desc'});
 
-      // Days go newest first, or oldest first with old=true. `day` (from a previous page's `next`) is where to resume, so the days before it in that order are skipped.
-      // `from` and `to` skip the days before and after them altogether (the query itself still filters by time within the first and last day).
-      var old = params.old === 'true';
-      var files = fs.readdirSync (DATA).sort ();
-      var days = dale.fil (old ? files : files.reverse (), undefined, function (file) {
-         var day = (file.match (/^(\d{4}-\d{2}-\d{2})\.sqlite$/) || []) [1];
-         if (! day || (params.from !== undefined && day < params.from) || (params.to !== undefined && day > params.to)) return;
-         if (params.day === undefined || (old ? day >= params.day : day <= params.day)) return day;
-      });
-
-      var cancel = search (days, query, skip + limit, params.day, offset, function (error, rows, next) {
+      var reply200 = function (error, rows, next) {
          if (error) return reply (rs, 400, {error: error});
          reply (rs, 200, {rows: rows.slice (skip), next: next});
-      });
+      }
+      var cancel = params.sort
+         ? sorted (w.days, w.query, skip + limit, raw, params.sort === 'desc', reply200)
+         : search (w.days, w.query, skip + limit, params.day, offset, raw, reply200);
 
       // If the client goes away (e.g. it cancelled because the query changed), drop the search, killing any day queries still running.
+      rs.on ('close', function () {
+         if (! rs.writableEnded) cancel (true);
+      });
+   }],
+
+   // How many rows a query has over the whole window (same query, from and to as /log). The client asks for it separately, after the first page, so the results don't wait for it.
+   ['get', '/log/count', function (rq, rs) {
+      var w = logParams (rq.data.query || {});
+      if (w.error) return reply (rs, 400, {error: w.error});
+      var cancel = count (w.days, w.query, function (error, total) {
+         if (error) return reply (rs, 400, {error: error});
+         reply (rs, 200, {total: total});
+      });
       rs.on ('close', function () {
          if (! rs.writableEnded) cancel (true);
       });

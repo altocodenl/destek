@@ -97,11 +97,13 @@ var toCondition = function (term) {
 // Splits a query into its search terms and its directives:
 // - @not negates the term after it: `a @not b` is a AND NOT b. A log without the field counts as not matching it, so `@not code:500` keeps logs that have no code.
 // - @ctx:N shows N logs on each side of each match, as neighbors in time within the same day.
-// - @old shows the oldest logs first.
+// - @old shows the oldest logs first. It's the same as @sortr.
 // - @last:N keeps only logs from the last N days; @lasty:N, @lastM:N, @lastd:N, @lasth:N, @lastm:N, @lasts:N count in years, months, days (same as @last:N), hours, minutes, seconds.
 // - @from:N and @to:N keep only logs from N days ago or later, and from N days ago or earlier, with the same units as @last: `@fromd:7 @tod:3` is from 7 to 3 days ago. @last:N is @from:N.
+// - @sort:field shows the logs with the largest values of the field first, like time goes newest first; @sortr:field reverses it (smallest first, ties oldest first). Logs without the field go last; ties go by time.
+//   Without a field they sort by time: @sort is the default order, so it does nothing, and @sortr is @old. Not with @ctx (contexts follow time) or graphs.
 // - @show:field,... shows only those fields of each log (nested ones too, as in @show:cpu.cores), in that order. Time and tags are always shown.
-// - Charts, one point per day:
+// - Graphs, one point per day:
 //   - @count: how many logs match.
 //   - @count:field: how many matching logs have each value of the field.
 //   - @sum:field, @avg:field, @min:field, @max:field: over the field's numeric values in matching logs.
@@ -109,9 +111,10 @@ var toCondition = function (term) {
 //   - @values:field: how many distinct values the field takes in matching logs.
 //   - @values: how many distinct top-level keys the fields of matching logs have (which fields exist, and how many logs have each).
 //   A suffix of y, M, d, h, m or s makes it one point per year, month, day (the default), hour, minute or second instead: @countM, @countd, @avgm:ms, @p99h:ms.
-//   @group:field splits a chart into one series per value of the field (the 8 with most logs), as in @p95:ms @group:fn. Logs without the field go in `(none)`.
-//   @count @group:field is the same as @count:field; @count:a @group:b stacks a bar per pair of values. Without a chart, or without a field, @group is ignored.
-// Only one chart for now: the first chart directive wins.
+//   @group:field splits a graph into one series per value of the field (the 8 with most logs), as in @p95:ms @group:fn. Logs without the field go in `(none)`.
+//   @group:a,b,... makes one series per combination of values, labelled `a · b`. A missing field is `(none)` in its place.
+//   @count @group:field is the same as @count:field; @count @group:a,b stacks a bar per combination of a and b, and @count:a @group:b per pair of values. Without a graph, or without a field, @group is ignored.
+// Only one graph for now: the first graph directive wins.
 var UNITS = {y: 'year', M: 'month', d: 'day', h: 'hour', m: 'minute', s: 'second'};
 
 var parse = function (query) {
@@ -124,6 +127,13 @@ var parse = function (query) {
       if (match) {
          var key = match [1] === 'last' ? 'from' : match [1];
          if (! parsed [key]) parsed [key] = {unit: UNITS [match [2]] || 'day', n: Number (match [3])};
+         return;
+      }
+      // @sortr reverses the order, whatever it sorts by, which is all @old does.
+      match = term.match (/^@sort(r?)(?::([\w.-]*))?$/);
+      if (match) {
+         if (match [1]) parsed.old = true;
+         if (match [2] && ! parsed.sort) parsed.sort = match [2];
          return;
       }
       match = term.match (/^@show:([\w.-]+(?:,[\w.-]+)*)$/);
@@ -140,16 +150,20 @@ var parse = function (query) {
          return;
       }
       if (/^@group:?$/.test (term)) return;
-      match = term.match (/^@group:([\w.-]+)$/);
+      match = term.match (/^@group:([\w.-]+(?:,[\w.-]+)*)$/);
       if (match) {
-         if (! parsed.group) parsed.group = match [1];
+         // A field given twice counts once.
+         var fields = match [1].split (',');
+         if (! parsed.group) parsed.group = dale.fil (fields, undefined, function (field, k) {
+            if (fields.indexOf (field) === k) return field;
+         });
          return;
       }
       parsed.terms.push (term);
    });
    if (parsed.metric && parsed.group) {
-      // @count already splits by the values of its field.
-      if (parsed.metric.kind === 'count' && ! parsed.metric.field) parsed.metric.field = parsed.group;
+      // @count already splits by the values of its field. Several fields stay a group, so their labels keep the order they were written in.
+      if (parsed.metric.kind === 'count' && ! parsed.metric.field && parsed.group.length === 1) parsed.metric.field = parsed.group [0];
       else parsed.metric.group = parsed.group;
    }
    return parsed;
@@ -186,16 +200,20 @@ var toSQL = function (query, now) {
    });
    if (parsed.from) conditions.push ('t >= ' + quote (since (parsed.from, now)));
    if (parsed.to)   conditions.push ('t <= ' + quote (since (parsed.to, now)));
-   // Charts return one row per bucket (per bucket and value for @count:field and @values:field), with n = how many logs went into it.
+   // Graphs return one row per bucket (per bucket and value for @count:field and @values:field), with n = how many logs went into it.
    // Buckets are prefixes of t (an ISO date): `2026`, `2026-11`, `2026-11-27`, `2026-11-27T10`, `2026-11-27T10:05`, `2026-11-27T10:05:03`.
-   // Each day file is queried separately, so a year or month bucket comes back as one row per day: drawChart merges them.
+   // Each day file is queried separately, so a year or month bucket comes back as one row per day: drawGraph merges them.
    // That's why @values returns its distinct values rather than COUNT (DISTINCT): distinct counts from different days can't be added up.
    if (metric) {
       var bucket = metric.unit === 'day' ? 'day' : 'substr (t, 1, ' + {year: 4, month: 7, hour: 13, minute: 16, second: 19} [metric.unit] + ')';
       var path = metric.field && jsonPath (metric.field), value = 'json_extract (fields, ' + path + ')', select;
       var where = function () {return conditions.length ? ' WHERE ' + conditions.join (' AND ') : ''};
       // With @group, every query also returns grp (NULL for logs without the field) and groups by it, so rows are per bucket and group.
-      var grp = metric.group ? ', json_extract (fields, ' + jsonPath (metric.group) + ') AS grp' : '', byGrp = metric.group ? ', grp' : '';
+      // With several group fields, grp is a JSON array of their values: one column still, so every query below groups by it unchanged, and each combination is its own group.
+      var grpValue = metric.group && (metric.group.length === 1 ? 'json_extract (fields, ' + jsonPath (metric.group [0]) + ')' : 'json_array (' + dale.go (metric.group, function (field) {
+         return 'json_extract (fields, ' + jsonPath (field) + ')';
+      }).join (', ') + ')');
+      var grp = metric.group ? ', ' + grpValue + ' AS grp' : '', byGrp = metric.group ? ', grp' : '';
       // @values without a field: each top-level key of fields, with how many logs have it, like @values:field does with values.
       // Logs are filtered (and bucketed) in a subquery first, so that json_each's own columns (key, value, id, type...) can't clash with the conditions.
       // It groups by k.key, not by the alias: a bare `value` in GROUP BY would be json_each's value column.
@@ -212,7 +230,7 @@ var toSQL = function (query, now) {
          // Only numbers count (SUM and AVG would read other text as 0, MIN and MAX would compare it as text).
          conditions.push ("json_type (fields, " + path + ") IN ('integer', 'real')");
          if (metric.kind === 'p') {
-            // Percentiles of different days can't be combined, so year and month buckets get each value with its count, and drawChart finds the percentile.
+            // Percentiles of different days can't be combined, so year and month buckets get each value with its count, and drawGraph finds the percentile.
             if (metric.unit === 'year' || metric.unit === 'month') return 'SELECT ' + bucket + ' AS bucket' + grp + ', ' + value + ' AS value, COUNT (*) AS n FROM logs' + where () + ' GROUP BY bucket' + byGrp + ', value';
             // Smaller buckets fit in one day file: the nearest-rank percentile is the value at position ceil (n * pct / 100) in sorted order.
             return 'SELECT bucket' + byGrp + ', v AS value, n FROM (SELECT bucket' + byGrp + ', v, ROW_NUMBER () OVER (PARTITION BY bucket' + byGrp + ' ORDER BY v) AS rank, COUNT (*) OVER (PARTITION BY bucket' + byGrp + ') AS n FROM (SELECT ' + bucket + ' AS bucket' + grp + ', ' + value + ' AS v FROM logs' + where () + ')) WHERE rank = MAX (1, (n * ' + metric.pct + ' + 99) / 100)';
@@ -223,6 +241,8 @@ var toSQL = function (query, now) {
    }
    // @old flips the order within each day; the server flips the order of the days (see `old` in the logs query).
    var dir = parsed.old ? 'ASC' : 'DESC';
+   // @sort selects the field as `sort`, for the server to merge the days by, and orders by it (logs without it last), then by time.
+   if (parsed.sort && ! ctx) return 'SELECT *, json_extract (fields, ' + jsonPath (parsed.sort) + ') AS sort FROM logs' + (conditions.length ? ' WHERE ' + conditions.join (' AND ') : '') + ' ORDER BY sort IS NULL, sort ' + dir + ', t ' + dir + ', id ' + dir;
    if (! ctx || ! conditions.length) return 'SELECT * FROM logs' + (conditions.length ? ' WHERE ' + conditions.join (' AND ') : '') + ' ORDER BY t ' + dir + ', id ' + dir;
    // Each condition is 0 or 1 (NULL for a missing field), so MAX over the window is 1 when any log within ctx rows matches. Overlapping contexts merge, without duplicates.
    // pos is each log's position in the day, newest first whatever the display order, so the client can tell which results are contiguous and how far each one is from a match.
@@ -260,6 +280,19 @@ var lastRun = {};
 // The timeout that fires the logs query once typing pauses.
 var debounce;
 
+// The interval that re-runs the query every second while tail is on.
+var tailing;
+
+// The count request in flight, and the SQL the shown total is for (with when it was asked for): another page of the same query keeps the total, and tail refreshes it at most every 10 seconds.
+var counting, counted = {};
+
+// Bytes as B, KB or MB.
+var size = function (bytes) {
+   if (bytes < 1024) return bytes + ' B';
+   if (bytes < 1024 * 1024) return Math.round (bytes / 1024) + ' KB';
+   return (bytes / 1024 / 1024).toFixed (1) + ' MB';
+}
+
 // Changes to the query less than a second apart (typing) share one history entry, so back goes to the query before them, not to the previous character.
 // `editing` is the timeout that ends the current entry; while it's pending, query changes replace that entry instead of adding one.
 var editing;
@@ -271,16 +304,16 @@ var hashQuery = function () {
    catch (error) {return hash}
 }
 
-// *** CHART ***
+// *** GRAPH ***
 
 // The Chart.js instance currently drawn, if any.
-var chart;
+var graph;
 
 var palette = ['#94b8ff', '#ff7a75', '#7ee2a8', '#ffd27a', '#c39bff', '#6fd8e6', '#ff9fd0', '#c8d17a'];
 
-// What a chart shows, shared by the chart and the table below it: a label per bucket with hits (oldest first), and the series drawn over them.
+// What a graph shows, shared by the graph and the table below it: a label per bucket with hits (oldest first), and the series drawn over them.
 // @count gives stacked bars, one series per value; everything else gives a line (one per group with @group), each with how many logs went into each point (n).
-var chartData = function (metric) {
+var graphData = function (metric) {
    // Only buckets with at least one hit, oldest first.
    var days = dale.keys (dale.obj (metric.rows, function (row) {
       if (row.n > 0) return [row.bucket, true];
@@ -290,15 +323,19 @@ var chartData = function (metric) {
       return day.replace ('T', ' ') + (metric.unit === 'hour' ? ':00' : '');
    }
    var labels = dale.go (days, label);
+   // Several group fields come as a JSON array of values: `a · b`, with `(none)` for a missing one.
    var groupLabel = function (row) {
-      return row.grp === null || row.grp === undefined ? '(none)' : String (row.grp);
+      var one = function (value) {return value === null || value === undefined ? '(none)' : String (value)};
+      if (metric.group.length > 1) return dale.go (teishi.parse (row.grp), one).join (' · ');
+      return one (row.grp);
    }
 
    if (metric.kind === 'count') {
       // One stacked series per value (per group and value with @group): the 8 most frequent, the rest summed as 'other'.
       var counts = {}, totals = {};
       dale.go (metric.rows, function (row) {
-         var value = (metric.group ? groupLabel (row) + ' · ' : '') + (metric.field ? String (row.value) : 'logs');
+         // `group · value`; just the group for @count @group:a,b, and `logs` for a bare @count.
+         var value = dale.fil ([metric.group ? groupLabel (row) : undefined, metric.field ? String (row.value) : (metric.group ? undefined : 'logs')], undefined, function (part) {return part}).join (' · ');
          counts [row.bucket] = counts [row.bucket] || {};
          counts [row.bucket] [value] = (counts [row.bucket] [value] || 0) + row.n;
          totals [value] = (totals [value] || 0) + row.n;
@@ -405,26 +442,103 @@ var round = function (value) {
    return Math.round (value * 100) / 100;
 }
 
-var drawChart = function () {
-   if (chart) chart.destroy ();
-   chart = undefined;
-   var metric = B.get ('metric'), canvas = document.getElementById ('chart');
+// While hovering a line graph, a hairline marks the bucket the tooltip is about. Drawn under the lines.
+var crosshair = {id: 'crosshair', beforeDatasetsDraw: function (graph) {
+   var active = graph.tooltip && graph.tooltip.getActiveElements ();
+   if (graph.config.type !== 'line' || ! active || ! active.length) return;
+   var x = active [0].element.x, area = graph.chartArea, context = graph.ctx;
+   context.save ();
+   context.strokeStyle = css.colors.dgray;
+   context.globalAlpha = 0.5;
+   context.lineWidth = 1;
+   context.beginPath ();
+   context.moveTo (x, area.top);
+   context.lineTo (x, area.bottom);
+   context.stroke ();
+   context.restore ();
+}};
+
+var drawGraph = function () {
+   if (graph) graph.destroy ();
+   graph = undefined;
+   var metric = B.get ('metric'), canvas = document.getElementById ('graph');
    if (! metric || ! canvas || ! window.Chart) return;
 
    Chart.defaults.color = css.colors.dgray;
    Chart.defaults.borderColor = css.colors.dborder;
+   Chart.defaults.font.family = getComputedStyle (document.body).fontFamily;
+   Chart.defaults.font.size = 12;
 
-   var data = chartData (metric);
-   var config = {type: data.type, data: {labels: data.labels, datasets: data.datasets}};
-   if (data.type === 'bar') config.options = {scales: {x: {stacked: true}, y: {stacked: true, beginAtZero: true}}};
-   else config.options = {scales: {y: {beginAtZero: true}}, plugins: {tooltip: {callbacks: {label: function (item) {
+   var data = graphData (metric), surface = css.colors.dmidnight, single = data.datasets.length === 1;
+
+   if (data.type === 'bar') dale.go (data.datasets, function (dataset) {
+      // Thin columns, separated by a 2px gap in the page's color, with only the top of each stack rounded.
+      dataset.maxBarThickness = 24;
+      dataset.borderWidth = {top: 2};
+      dataset.borderColor = surface;
+      dataset.borderRadius = function (context) {
+         var datasets = context.chart.data.datasets;
+         // Topmost when no visible series above it has a value in this bucket.
+         var top = dale.stop (dale.times (datasets.length - 1 - context.datasetIndex, context.datasetIndex + 1), false, function (k) {
+            if (context.chart.isDatasetVisible (k) && datasets [k].data [context.dataIndex]) return false;
+         }) !== false;
+         return top ? {topLeft: 4, topRight: 4} : 0;
+      }
+   });
+   else dale.go (data.datasets, function (dataset) {
+      // 2px smooth lines without dots, except where a point has no neighbors (it would be invisible otherwise). Monotone curves never overshoot the data.
+      dataset.borderWidth = 2;
+      dataset.cubicInterpolationMode = 'monotone';
+      dataset.pointBackgroundColor = dataset.borderColor;
+      dataset.pointRadius = function (context) {
+         var values = context.dataset.data, k = context.dataIndex;
+         return values [k] !== null && values [k - 1] == null && values [k + 1] == null ? 3 : 0;
+      }
+      dataset.pointHoverRadius = 5;
+      dataset.pointHoverBorderWidth = 2;
+      dataset.pointHoverBorderColor = surface;
+      // A lone line gets a faint wash under it; several lines would muddy each other.
+      if (single) {
+         dataset.fill = 'origin';
+         dataset.backgroundColor = dataset.borderColor + '1a';
+      }
+   });
+
+   var config = {type: data.type, data: {labels: data.labels, datasets: data.datasets}, plugins: [crosshair], options: {
+      animation: false,
+      maintainAspectRatio: false,
+      // Hovering anywhere over a bucket shows all its series.
+      interaction: {mode: 'index', intersect: false},
+      layout: {padding: {top: 4}},
+      scales: {
+         x: {stacked: data.type === 'bar', grid: {display: false}, ticks: {maxRotation: 0, autoSkipPadding: 16}},
+         y: {stacked: data.type === 'bar', beginAtZero: true, border: {display: false}, grid: {drawTicks: false}, ticks: {maxTicksLimit: 6, padding: 8}},
+      },
+      plugins: {
+         // One series needs no legend: the query says what it is.
+         legend: {display: ! single, align: 'start', labels: {usePointStyle: true, pointStyle: 'circle', boxWidth: 8, boxHeight: 8, padding: 16}},
+         tooltip: {
+            backgroundColor: css.colors.dinput,
+            borderColor: css.colors.dborder,
+            borderWidth: 1,
+            titleColor: css.colors.dtext,
+            bodyColor: css.colors.dtext,
+            padding: 10,
+            cornerRadius: 4,
+            boxPadding: 4,
+            usePointStyle: true,
+            // Series without logs in the bucket are left out: a gap in a line, a zero in a stack (a line's own 0 is a value, so it stays).
+            filter: function (item) {return item.raw !== null && (data.type === 'line' || item.raw !== 0)},
+            callbacks: {labelPointStyle: function () {return {pointStyle: 'circle'}}},
+         },
+      },
+   }};
+   if (data.type === 'line') config.options.plugins.tooltip.callbacks.label = function (item) {
       var n = item.dataset.n [item.dataIndex];
       return item.dataset.label + ': ' + round (item.raw) + ' (' + n + (n === 1 ? ' log)' : ' logs)');
-   }}}}};
-   if (data.hidden) config.options.plugins.title = {display: true, text: '+' + data.hidden + ' more group' + (data.hidden === 1 ? '' : 's') + ' not shown'};
-   config.options.animation = false;
-   config.options.maintainAspectRatio = false;
-   chart = new Chart (canvas, config);
+   }
+   if (data.hidden) config.options.plugins.title = {display: true, align: 'start', text: '+' + data.hidden + ' more group' + (data.hidden === 1 ? '' : 's') + ' not shown'};
+   graph = new Chart (canvas, config);
 }
 
 // *** NATIVE RESPONDERS ***
@@ -470,7 +584,9 @@ B.mrespond ([
       }, 150);
    }],
 
-   ['query', 'logs', function (x) {
+   // `quiet` (from tail) skips "Querying…" so the results don't flash every second, and skips the run if the last one hasn't come back yet.
+   ['query', 'logs', function (x, quiet) {
+      if (quiet && inflight) return;
       // Cancel the previous query's request; the server stops scanning when the connection closes.
       if (inflight) inflight.abort ();
       var token = current = {};
@@ -479,17 +595,24 @@ B.mrespond ([
       lastRun = {query: query, page: page.n, now: now};
       var isSQL = /^\s*(select|with)\b/i.test (query);
       var sql = isSQL ? query : toSQL (query, now);
+      // For the sql checkbox: the SQL this query compiles to (the query itself when it's raw SQL).
+      B.call (x, 'set', 'sql', sql);
       var parsed = isSQL ? {} : parse (query), metric = parsed.metric, old = parsed.old;
-      // Charts always load everything, so they ignore @page.
+      // The same cases where toSQL sorts by the field.
+      var sort = parsed.sort && ! metric && ! parsed.ctx ? (old ? 'asc' : 'desc') : undefined;
+      // Graphs always load everything, so they ignore @page.
       B.call (x, 'set', 'page', metric ? 1 : page.n);
       var skip = metric ? 0 : (page.n - 1) * PAGE;
       // With @last, @from and @to, the server can skip whole day files outside the window.
       var from = parsed.from ? since (parsed.from, now).slice (0, 10) : undefined;
       var to = parsed.to ? since (parsed.to, now).slice (0, 10) : undefined;
-      var start = Date.now (), rows = [], pages = 0;
-      B.call (x, 'set', 'status', {pending: true});
+      // bytes adds up every response of this query (graphs can take several).
+      var start = Date.now (), rows = [], pages = 0, bytes = 0;
+      if (! quiet) B.call (x, 'set', 'status', {pending: true});
       var fetch = function (next) {
-         var url = '/log?limit=' + (metric ? 1000 : PAGE) + '&query=' + encodeURIComponent (sql) + (old ? '&old=true' : '') + (from ? '&from=' + from : '') + (to ? '&to=' + to : '') + (skip ? '&skip=' + skip : '') + (next ? '&day=' + next.day + '&offset=' + next.offset : '');
+         // raw only comes back when it's shown (graphs never use it).
+         var raw = ! metric && B.get (['show', 'raw']);
+         var url = '/log?limit=' + (metric ? 1000 : PAGE) + '&query=' + encodeURIComponent (sql) + (old ? '&old=true' : '') + (raw ? '&raw=1' : '') + (sort ? '&sort=' + sort : '') + (from ? '&from=' + from : '') + (to ? '&to=' + to : '') + (skip ? '&skip=' + skip : '') + (next ? '&day=' + next.day + '&offset=' + next.offset : '');
          var request = c.ajax ('get', url, {}, '', function (error, rs) {
             if (inflight === request.xhr) inflight = undefined;
             if (token !== current) return;
@@ -499,18 +622,22 @@ B.mrespond ([
                B.call (x, 'set', 'status', {ms: ms, error: 'error'});
                return B.call (x, 'set', 'error', (teishi.parse (error.responseText) || {}).error || error.responseText);
             }
+            // The size of the response body as received (UTF-8), before parsing.
+            bytes += new Blob ([rs.xhr.responseText]).size;
             rows = rows.concat (rs.body.rows);
-            // A chart needs every day, so metrics keep paging (up to 10 pages of 1000 rows) instead of stopping at the first page.
+            // A graph needs every day, so metrics keep paging (up to 10 pages of 1000 rows) instead of stopping at the first page.
             if (metric && rs.body.next && ++pages < 10) return fetch (rs.body.next);
             B.call (x, 'rem', [], 'error');
             if (metric) {
                var buckets = dale.keys (dale.obj (rows, function (row) {if (row.n > 0) return [row.bucket, true]})).length;
-               B.call (x, 'set', 'status', {ms: ms, count: buckets, more: !! rs.body.next, unit: metric.unit});
+               B.call (x, 'set', 'status', {ms: ms, count: buckets, more: !! rs.body.next, unit: metric.unit, bytes: bytes});
                B.call (x, 'set', 'logs', []);
                B.call (x, 'rem', [], 'next');
                return B.call (x, 'set', 'metric', {kind: metric.kind, unit: metric.unit, field: metric.field, pct: metric.pct, group: metric.group, rows: rows});
             }
-            B.call (x, 'set', 'status', {ms: ms, count: rows.length, more: !! rs.body.next});
+            // Before the status, so a total for another query is never shown with these results. Without a next page, the total is already known.
+            B.call (x, 'count', 'logs', {sql: sql, from: from, to: to, quiet: quiet, known: rs.body.next ? undefined : skip + rows.length});
+            B.call (x, 'set', 'status', {ms: ms, count: rows.length, more: !! rs.body.next, bytes: bytes});
             B.call (x, 'rem', [], 'metric');
             B.call (x, 'set', 'only', parsed.show);
             B.call (x, 'set', 'logs', rows);
@@ -519,6 +646,29 @@ B.mrespond ([
          if (request) inflight = request.xhr;
       }
       fetch ();
+   }],
+
+   // The total runs as its own request, so the first page doesn't wait for a scan of the whole window.
+   ['count', 'logs', function (x, o) {
+      if (o.known !== undefined) {
+         if (counting) counting.abort ();
+         counting = undefined;
+         counted = {sql: o.sql, at: Date.now ()};
+         return B.call (x, 'set', 'total', o.known);
+      }
+      // Tail keeps a count still running, and a total under 10 seconds old. Otherwise, another page of the same query keeps its total.
+      if (o.quiet ? (counting || Date.now () - counted.at < 10000) : o.sql === counted.sql) return;
+      if (counting) counting.abort ();
+      // Tail keeps showing the last total until the new one arrives.
+      if (! o.quiet) B.call (x, 'rem', [], 'total');
+      var mine = counted = {sql: o.sql, at: Date.now ()};
+      var request = c.ajax ('get', '/log/count?query=' + encodeURIComponent (o.sql) + (o.from ? '&from=' + o.from : '') + (o.to ? '&to=' + o.to : ''), {}, '', function (error, rs) {
+         if (counted !== mine) return;
+         counting = undefined;
+         if (error) return B.call (x, 'rem', [], 'total');
+         B.call (x, 'set', 'total', rs.body.total);
+      });
+      counting = request && request.xhr;
    }],
 
    // Posts the file as text/plain, so the server stores it line by line as it arrives (and deduplicates its lines), whatever the file's own type.
@@ -532,6 +682,8 @@ B.mrespond ([
             var body = teishi.parse (text) || {};
             if (! response.ok) return B.call (x, 'set', 'upload', {name: file.name, error: body.error || text, count: body.count, duplicates: body.duplicates});
             B.call (x, 'set', 'upload', {name: file.name, count: body.count, duplicates: body.duplicates});
+            // New logs change the total even though the SQL is the same.
+            counted = {};
             B.call (x, 'query', 'logs');
          });
       }).catch (function () {
@@ -551,11 +703,26 @@ B.mrespond ([
       B.call (x, 'set', 'query', withPage (B.get ('query') || '', page - 1));
    }],
 
-   // Chart.js draws on the canvas imperatively, so the chart is redrawn after the view has rendered the canvas.
+   // The rows only carry raw when it was asked for, so showing it runs the query again.
+   ['change', ['show', 'raw'], function (x) {
+      B.call (x, 'query', 'logs');
+   }],
+
+   // Tail re-runs the query every second. Each run gets a fresh `now`, so @last moves forward too.
+   ['change', 'tail', function (x) {
+      clearInterval (tailing);
+      tailing = undefined;
+      if (! B.get ('tail')) return;
+      tailing = setInterval (function () {
+         if (! document.hidden) B.call (x, 'query', 'logs', true);
+      }, 1000);
+   }],
+
+   // Chart.js draws on the canvas imperatively, so the graph is redrawn after the view has rendered the canvas.
    ['change', 'metric', function (x) {
-      // A new chart starts with its lists of values folded.
+      // A new graph starts with its lists of values folded.
       B.call (x, 'rem', ['show'], 'values');
-      setTimeout (drawChart);
+      setTimeout (drawGraph);
    }],
 ]);
 
@@ -700,12 +867,12 @@ views.values = function (values, key, expanded) {
    ];
 }
 
-// The chart's values as a table, one row per bucket in the same order as the chart.
+// The graph's values as a table, one row per bucket in the same order as the graph.
 // Stacked bars get a column per series (plus a total when there's more than one); a line gets its value and how many logs went into it.
 // @values also gets the distinct values themselves, and a first row 'all' with the distinct values across every bucket.
-// The table is its own view, so expanding a list of values doesn't redraw the chart.
-views.chartTable = function (metric) {
-   var data = chartData (metric), line = data.type === 'line', hasValues = !! data.values;
+// The table is its own view, so expanding a list of values doesn't redraw the graph.
+views.graphTable = function (metric) {
+   var data = graphData (metric), line = data.type === 'line', hasValues = !! data.values;
    var headers = [metric.unit].concat (dale.go (data.datasets, function (dataset) {return dataset.label}));
    if (line) headers.push ('logs');
    else if (data.datasets.length > 1) headers.push ('total');
@@ -769,34 +936,58 @@ views.main = function () {
             value: query,
          }];
       }),
-      B.view ([['status'], ['page'], ['next']], function (status, page, next) {
+      B.view ([['status'], ['page'], ['next'], ['tail'], ['total'], ['show', 'raw'], ['show', 'sql'], ['sql']], function (status, page, next, tail, total, showRaw, showSQL, sql) {
          if (! status) return ['div'];
-         if (status.pending) return ['div', {class: 'dfield f6 mb3 pending'}, 'Querying…'];
+         if (status.pending) return ['div', {class: 'dfield f5 mb3 pending'}, 'Querying…'];
          var took = ' in ' + status.ms.toLocaleString () + ' ms';
-         if (status.error) return ['div', {class: 'dred f6 mb3'}, 'Failed (' + status.error + ')' + took];
+         var box = function (label, title, path, checked) {
+            return ['label', {class: 'dgray ml3 pointer', title: title}, [
+               ['input', {
+                  checked: !! checked,
+                  class: 'mr1',
+                  onchange: B.ev ('set', path, {raw: 'this.checked'}),
+                  type: 'checkbox',
+               }],
+               label,
+            ]];
+         }
+         // Graphs never show raw, so its checkbox is only for logs.
+         var boxes = [
+            box ('tail', 'Re-run the query every second', 'tail', tail),
+            status.unit ? '' : box ('raw', 'Show each log as it was received', ['show', 'raw'], showRaw),
+            box ('sql', 'Show the SQL the query runs as', ['show', 'sql'], showSQL),
+         ];
+         // The SQL goes on its own line below the checkboxes, wrapped, since it's usually longer than the page is wide.
+         var sqlLine = showSQL && sql ? ['div', {class: 'code dtext f6 mt2', style: 'white-space: pre-wrap; word-break: break-all'}, sql] : '';
+         // The checkboxes are also shown on errors, so tail can still be turned off when a query fails (and the SQL can be checked).
+         if (status.error) return ['div', {class: 'dred f5 mb3'}, ['Failed (' + status.error + ')' + took, boxes, sqlLine]];
          var unit = status.unit || 'result';
          var back = page && ! status.unit ? page - 1 : 0;
          // After the first page, show which results these are: every page before this one was full.
          var text = back
             ? (status.count ? (back * PAGE + 1) + '–' + (back * PAGE + status.count) + ' ' + unit + 's' : 'No results on page ' + page)
             : (status.more ? status.count + '+' : status.count) + ' ' + unit + (status.count === 1 && ! status.more ? '' : 's');
-         // Charts load every page at once, so arrows are only for logs, and only when there's another page.
+         // Once the count is back: which results these are, out of how many. Until then, `100+` as before.
+         if (! status.unit && status.count && (back || status.more) && total !== undefined) text = (back * PAGE + 1) + '–' + (back * PAGE + status.count) + ' of ' + total.toLocaleString () + ' ' + unit + (total === 1 ? '' : 's');
+         // Graphs load every page at once, so arrows are only for logs, and only when there's another page.
          var arrow = function (label, enabled, verb) {
             var attributes = {class: 'b--dborder ba br2 ph2 ml2 ' + (enabled ? 'dfield pointer' : 'dborder'), title: verb === 'prev' ? 'Previous page' : 'Next page'};
             if (enabled) attributes.onclick = B.ev ('page', verb);
             return ['span', attributes, label];
          }
-         return ['div', {class: 'dgray f6 mb3'}, [
-            text + took,
+         return ['div', {class: 'dgray f5 mb3'}, [
+            text + took + ' · ' + size (status.bytes),
             ! status.unit && (back || next) ? [arrow ('←', back > 0, 'prev'), arrow ('→', !! next, 'next')] : '',
+            boxes,
+            sqlLine,
          ]];
       }),
       B.view ([['error'], ['metric']], function (error, metric) {
          if (error || ! metric) return ['div'];
          if (dale.stop (metric.rows, true, function (row) {return row.n > 0}) !== true) return ['div', {class: 'dgray'}, 'No results'];
          return ['div', [
-            ['div', {class: 'mb3', style: 'height: 360px; position: relative'}, ['canvas', {id: 'chart'}]],
-            views.chartTable (metric),
+            ['div', {class: 'mb3', style: 'height: 360px; position: relative'}, ['canvas', {id: 'graph'}]],
+            views.graphTable (metric),
          ]];
       }),
       B.view ([['error'], ['logs'], ['show', 'raw'], ['metric']], function (error, logs, showRaw, metric) {
@@ -806,7 +997,8 @@ views.main = function () {
          if (error) return ['pre', {class: 'dred f6'}, error];
          if (metric) return ['div'];
          if (! logs || ! logs.length) return ['div', {class: 'dgray'}, 'No results'];
-         var hasRaw = inc (dale.keys (logs [0]), 'raw');
+         // The rows only have raw when the raw checkbox is on.
+         var hasRaw = showRaw && inc (dale.keys (logs [0]), 'raw');
          // Context queries (@ctx:N) mark matches with `hit` and give each log its `pos` in the day.
          var hasCtx = inc (dale.keys (logs [0]), 'near');
          var columns = dale.fil (dale.keys (logs [0]), undefined, function (column) {
@@ -855,18 +1047,7 @@ views.main = function () {
                ]],
             ]];
          }
-         return ['div', [
-            hasRaw ? ['label', {class: 'db dgray f6 mb2 pointer'}, [
-               ['input', {
-                  checked: showRaw,
-                  class: 'mr2',
-                  onchange: B.ev ('set', ['show', 'raw'], {raw: 'this.checked'}),
-                  type: 'checkbox',
-               }],
-               'Show raw',
-            ]] : '',
-            ['div', {class: 'code f6 logs'}, hasCtx ? views.context (logs, row) : dale.go (logs, row)],
-         ]];
+         return ['div', {class: 'code f6 logs'}, hasCtx ? views.context (logs, row) : dale.go (logs, row)];
       }),
    ]];
 }

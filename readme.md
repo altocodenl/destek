@@ -27,7 +27,7 @@ Destek is concerned with this "third class" data. There is already a vast amount
 4. **Queue == logs**: following certain conventions, the picking up of a queue item, and its finishing (or erroring) can be represented with a stream of logs.
 5. **Events == logs + time**: an event ("something happened") can be expressed with the appearance of a log. If we add time (cron), we can represent the presence (or absence) of a log as something that happened.
 6. **Actions == sequence of calls**: when an event happens, we can fire a sequence: a series of calls that can either 1) perform SQL queries; 2) send HTTP calls. This covers notifications, and it can even log who was notified and when (as logs).
-7. **A minimal query language that translates to pure SQL**: simple searches are done with a couple conventions you can learn in a minute. In the background, these are transformed into pure SQL. Complex queries can be written in SQL directly. Log filters can be used to get specific metrics.
+7. **A minimal query language that translates to pure SQL**: simple searches are done with a couple conventions you can learn in a minute. In the background, these are transformed into pure SQL. Complex queries can be written in SQL directly. Log filters can be used to get specific metrics. And the operators are independent and can compose.
 8. **Put it on the web**: destek is a minimal web server that listens through HTTP. Its UI is a simple web application that runs in any browser. You can post data to it through curl.
 9. **Use sqlite**: destek's logs live in sqlite files, one per day. They are very fast to query, extremely portable, and trivial to rotate (i.e. delete after N days).
 10. **Config as files**: all your destek configuration lives as a couple of plain files, one for auth tokens, another one to store your sequences and common queries.
@@ -61,35 +61,95 @@ Destek is portable and performant, because it's just a thin layer on top of sqli
 1. Data is stored as files. They can simply be copied from place to place, or deleted after a certain period.
 2. They can be queried very quickly (roughly, 1 second per GB of data).
 
+### Without a server
+
+`destek.html` is destek running entirely in your browser, for quick log analysis: open it (straight from disk works), click `+ add` to load log files, and query them. Nothing is uploaded anywhere: the logs live in memory, in SQLite compiled to WebAssembly, and go away when you close the tab. It loads SQLite and its libraries from a CDN (pinned to their versions and checked against their hashes), so it only needs `client.js` beside it and a connection to open; your logs never leave the browser.
+
+It runs the same client, query language and log parsing as the server, but on a single thread, so it suits files of up to a few hundred MB.
+
 ### Query language
 
 Terms are combined with AND. Any term can be mixed with any other. Most combinations make sense.
 
-- `word`: any log that matches `word`.
-- `word some`: any log that matches `word` and `some`.
-- `request`: any log that matches `request` or `REQUEST` or `Request`. All-lowercase matches any case; any uppercase letter makes it case-sensitive.
-- `field:value`: a field contains the value. Use dots for nested fields (`cpu.cores`) and numbers for array elements, counting from 1 (`disks.1.free`).
-- `tag:value`: a tag contains the value. Tags also take `=`, quotes and commas, like fields.
-- `field=value` or `field:"value"`: exact match, case-sensitive. `field="50"` matches both the number 50 and the text "50". Also works with `true` and `null`.
-- `field:a,b`: any of the values (also with `=`). `a,,b` or `"a,b"` is the literal value `a,b`.
-- `field>N`, `field>=N`, `field<N`, `field<=N`: compare as numbers when N is a number, as text otherwise (or when quoted: `ms>"100"`).
-- `@has:FIELD`: the log has the field, even if its value is null.
-- `@not TERM`: negate the next term.
-- `A @or B`: OR the terms on either side.
-- `@last:N`: only the last N days. `@lasty`, `@lastM`, `@lastd`, `@lasth`, `@lastm` and `@lasts` count in other units.
-- `@from:N`, `@to:N`: from N days ago, up to N days ago. They take the same units as `@last`: `@fromd:7 @tod:3`.
-- `@old`: oldest first.
-- `@ctx:N`: N neighboring logs on each side of each match.
-- `@show:FIELD,...`: show only those fields, in that order (nested ones too: `@show:cpu.cores`). Time and tags are always shown.
-- `@page:N`: Nth page of results.
-- Charts (one point per day by default):
-  - `@count` and `@count:FIELD`
-  - `@sum:FIELD`, `@avg:FIELD`, `@min:FIELD`, `@max:FIELD`
-  - `@pN:FIELD` (percentile, e.g. `@p95:ms`)
-  - `@values` and `@values:FIELD`
-  - Add `y`, `M`, `d`, `h`, `m` or `s` to change the bucket size: `@counth`, `@p99m:ms`.
-  - `@group:FIELD`: one series per value of the field.
-- A query starting with `SELECT` or `WITH` runs as raw SQL.
+1. Literal terms:
+
+A. `word`: any log that matches `word`.
+B. `word some`: any log that matches `word` and `some`.
+C. `request`: any log that matches `request` or `REQUEST` or `Request`. All-lowercase matches any case; any uppercase letter makes it case-sensitive.
+
+2. Field & tag matching:
+
+A. `tag:value`: a tag contains the value. Tags also take `=`, quotes and commas, like fields.
+B. `field:value`: a field contains the value. Use dots for nested fields (`cpu.cores`) and numbers for array elements, counting from 1 (`disks.1.free`).
+C. `field=value` or `field:"value"`: exact match, case-sensitive. `field="50"` matches both the number 50 and the text "50". Also works with `true` and `null`.
+D. `field:a,b`: any of the values (also with `=`). `a,,b` or `"a,b"` is the literal value `a,b`.
+E. `@has:FIELD`: the log has the field, even if its value is null.
+F. `@show:FIELD,...`: show only those fields, in that order (nested ones too: `@show:cpu.cores`). Time and tags are always shown.
+
+3. Numeric comparisons: `field>N`, `field>=N`, `field<N`, `field<=N`: compare as numbers when N is a number, as text otherwise (or when quoted: `ms>"100"`).
+
+4. Logical:
+
+A. `@not TERM`: negate the next term.
+B. `A @or B`: OR the terms on either side.
+
+5. Time:
+
+A. `@last:N`: only the last N days. `@lasty`, `@lastM`, `@lastd`, `@lasth`, `@lastm` and `@lasts` count in other units.
+B. `@from:N`, `@to:N`: from N days ago, up to N days ago. They take the same units as `@last`: `@fromd:7 @tod:3`.
+
+6. Sorting:
+
+A. `@sort:FIELD`: largest values of the field first, ties newest first. Logs without the field go last.
+B. `@sortr:FIELD`: the reverse: smallest values first, ties oldest first. Logs without the field still go last.
+C. `@old`: oldest first. Same as `@sortr` without a field (`@sort` without a field is the default order, so it does nothing).
+
+7. Context:
+
+A. `@ctx:N`: N neighboring logs on each side of each match.
+B. `@page:N`: Nth page of results.
+
+8. Graphs (every operator is daily but can take the same units as `@last`)
+
+A. `@count` and `@count:FIELD`
+B. `@sum:FIELD`, `@avg:FIELD`, `@min:FIELD`, `@max:FIELD`
+C. `@pN:FIELD` (percentile, e.g. `@p95:ms`)
+D. `@values` and `@values:FIELD`: distinct values.
+
+E. `@group:FIELD`: with any graph operator, creates one series per value of the field. `@group:FIELD,FIELD,...` creates one series per combination of values, labelled `a · b`; a missing field shows as `(none)`.
+
+9. Raw SQL: a query starting with `SELECT` or `WITH` runs as raw SQL.
+
+All operators, alphabetically:
+
+- `@avg:FIELD`: average of the field, as a graph (8).
+- `@count`, `@count:FIELD`: how many logs, or how many per value of the field, as a graph (8).
+- `@ctx:N`: N neighboring logs on each side of each match (7).
+- `@from:N`: only logs from N days ago or later; takes units like `@last` (5).
+- `@group:FIELD,...`: one series per value of the field, or per combination of values with several fields, with any graph operator (8).
+- `@has:FIELD`: the log has the field, even if its value is null (2).
+- `@last:N`: only the last N days; `@lasty`, `@lastM`, `@lastd`, `@lasth`, `@lastm`, `@lasts` count in other units (5).
+- `@max:FIELD`: maximum of the field, as a graph (8).
+- `@min:FIELD`: minimum of the field, as a graph (8).
+- `@not TERM`: negate the next term (4).
+- `@old`: oldest first, same as `@sortr` (6).
+- `A @or B`: OR the terms on either side (4).
+- `@page:N`: Nth page of results (7).
+- `@pN:FIELD`: Nth percentile of the field, as a graph, e.g. `@p95:ms` (8).
+- `@show:FIELD,...`: show only those fields, in that order (2).
+- `@sort:FIELD`: largest values of the field first (6).
+- `@sortr:FIELD`: smallest values of the field first; `@sortr` alone is `@old` (6).
+- `@sum:FIELD`: sum of the field, as a graph (8).
+- `@to:N`: only logs from N days ago or earlier; takes units like `@last` (5).
+- `@values`, `@values:FIELD`: how many distinct keys, or distinct values of the field, as a graph (8).
+
+And the symbols:
+
+- `:` contains, `=` exact match (2).
+- `,` any of the values, with `:` or `=` (2).
+- `,,`: a literal comma inside a value: `field:a,,b` contains `a,b` (2).
+- `>`, `>=`, `<`, `<=`: numeric comparisons (3).
+- `"..."`: quotes symbols, so they're taken literally. `"status:500"` and `"@old"` search for that text, `"hello there"` keeps the space, `field:"a,b"` is the single value `a,b`, and `ms>"100"` compares as text. A quoted value after `:` is also an exact match (2).
 
 ### Examples
 
@@ -100,11 +160,12 @@ Terms are combined with AND. Any term can be mixed with any other. Most combinat
 - `tag:deploy @fromd:14 @tod:7`: deploys from the week before last.
 - `@values:ip @last:1`: how many distinct IPs showed up today, and which ones.
 
-Filters and charts combine: the chart is drawn over the logs that match.
+Filters and graphs combine: the graph is drawn over the logs that match.
 
 - `path:login code=401 @counth`: failed logins per hour.
 - `tag:nginx @count:code @last:7`: responses per status code, per day, over the last week.
 - `tag:nginx code>=500 @counth @group:path`: server errors per hour, stacked by path.
+- `tag:nginx @counth @group:path,code`: requests per hour, stacked by path and status code.
 - `fn:checkout ms>1000 @countd @last:30`: slow checkouts per day, over the last month.
 - `tag:nginx path:/api @sumd:bytes`: bytes served by the API per day.
 - `tag:api @not @has:user @avgh:ms`: average response time per hour of requests without a user.
