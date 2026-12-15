@@ -118,7 +118,7 @@ B. `@page:N`: Nth page of results.
 A. `@count` and `@count:FIELD`
 B. `@sum:FIELD`, `@avg:FIELD`, `@min:FIELD`, `@max:FIELD`
 C. `@pN:FIELD` (percentile, e.g. `@p95:ms`)
-D. `@values` and `@values:FIELD`: distinct values.
+D. `@values` and `@values:FIELD`: distinct values. With a field, the distinct values of that field; without one, the distinct field names (top-level keys) in the matching logs, with how many logs have each, which is a quick way to see what fields your logs have.
 
 E. `@group:FIELD`: with any graph operator, creates one series per value of the field. `@group:FIELD,FIELD,...` creates one series per combination of values, labelled `a · b`; a missing field shows as `(none)`.
 
@@ -145,7 +145,7 @@ All operators, alphabetically:
 - `@sortr:FIELD`: smallest values of the field first; `@sortr` alone is `@old` (6).
 - `@sum:FIELD`: sum of the field, as a graph (8).
 - `@to:N`: only logs from N days ago or earlier; takes units like `@last` (5).
-- `@values`, `@values:FIELD`: how many distinct keys, or distinct values of the field, as a graph (8).
+- `@values`, `@values:FIELD`: the distinct field names (top-level keys) of matching logs, or the distinct values of the field, as a graph (8).
 
 And the symbols:
 
