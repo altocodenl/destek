@@ -553,6 +553,11 @@ dale.go (['popstate', 'hashchange'], function (event) {
    });
 });
 
+// Escape closes the manual.
+document.addEventListener ('keydown', function (ev) {
+   if (ev.key === 'Escape' && B.get (['manual', 'open'])) B.call ('set', ['manual', 'open'], false);
+});
+
 // *** RESPONDERS ***
 
 B.mrespond ([
@@ -724,6 +729,22 @@ B.mrespond ([
       B.call (x, 'rem', ['show'], 'values');
       setTimeout (drawGraph);
    }],
+
+   // Opening the manual focuses its search and stops the page behind it from scrolling; closing it gives the focus back to the query.
+   ['change', ['manual', 'open'], function (x) {
+      var open = B.get (['manual', 'open']);
+      document.body.style.overflow = open ? 'hidden' : '';
+      setTimeout (function () {
+         var input = open ? document.getElementById ('manual-search') : document.querySelector ('.query');
+         if (input) input.focus ();
+      });
+   }],
+
+   // Clicking an example in the manual runs it.
+   ['manual', 'try', function (x, query) {
+      B.call (x, 'set', ['manual', 'open'], false);
+      B.call (x, 'set', 'query', query);
+   }],
 ]);
 
 // *** VIEWS ***
@@ -738,6 +759,23 @@ var css = {
       dred:      '#ff7a75',
       dstripe:   '#1a2338',
       dtext:     '#e6e9f2',
+   },
+   // The manual: destek's own dark blues, a step lighter than the page so the panel stands out from it.
+   manual: {
+      panel:     '#182139',
+      paper:     '#1f2a44',
+      line:      '#2a3550',
+      ink:       '#e6e9f2',
+      body:      '#c3cade',
+      muted:     '#9aa4bf',
+      accent:    '#94b8ff',
+      field:     '#0d1424',
+      glow:      'rgba(148, 184, 255, .28)',
+   },
+   fonts: {
+      serif: "ui-serif, 'Tiempos Text', 'Iowan Old Style', Georgia, 'Times New Roman', serif",
+      sans:  "ui-sans-serif, -apple-system, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif",
+      mono:  "ui-monospace, 'SF Mono', Menlo, Consolas, monospace",
    },
 }
 
@@ -775,6 +813,136 @@ css.style = [
       'max-width': '30ch',
       'overflow-wrap': 'anywhere',
       width: 'max-content',
+   }],
+
+   // *** MANUAL ***
+
+   ['.manual-backdrop', {
+      position: 'fixed',
+      top: 0, right: 0, bottom: 0, left: 0,
+      'z-index': '10',
+      display: 'flex',
+      'align-items': 'center',
+      'justify-content': 'center',
+      padding: '4vh 16px',
+      'background-color': 'rgba(20, 20, 19, 0.55)',
+      'backdrop-filter': 'blur(6px)',
+      '-webkit-backdrop-filter': 'blur(6px)',
+      animation: 'manual-fade .18s ease-out',
+   }],
+   ['.manual', {
+      display: 'flex',
+      'flex-direction': 'column',
+      width: '100%',
+      'max-width': '780px',
+      'max-height': '88vh',
+      overflow: 'hidden',
+      'background-color': css.manual.panel,
+      color: css.manual.ink,
+      'border-radius': '18px',
+      'box-shadow': '0 30px 80px rgba(0, 0, 0, .45), 0 0 0 1px rgba(255, 255, 255, .06)',
+      'font-family': css.fonts.sans,
+      animation: 'manual-rise .26s cubic-bezier(.2, .8, .2, 1)',
+   }],
+   ['.manual-head', {
+      padding: '26px 32px 18px',
+      'border-bottom': '1px solid ' + css.manual.line,
+      background: 'linear-gradient(180deg, ' + css.manual.paper + ' 0%, ' + css.manual.panel + ' 100%)',
+   }],
+   ['.manual-title', {
+      'font-family': css.fonts.serif,
+      'font-size': '28px',
+      'letter-spacing': '-0.01em',
+   }],
+   ['.manual-close', {
+      cursor: 'pointer',
+      color: css.manual.muted,
+      'font-size': '26px',
+      'line-height': '1',
+      padding: '2px 8px 4px',
+      'border-radius': '8px',
+      transition: 'all .15s',
+   }],
+   ['.manual-close:hover', {color: css.manual.ink, 'background-color': css.manual.paper}],
+   ['.manual-lede', {
+      'font-family': css.fonts.serif,
+      'font-size': '16px',
+      'line-height': '1.5',
+      color: css.manual.body,
+      margin: '10px 0 16px',
+   }],
+   ['.manual-search', {
+      width: '100%',
+      'box-sizing': 'border-box',
+      padding: '12px 16px',
+      'font-family': css.fonts.sans,
+      'font-size': '16px',
+      color: css.manual.ink,
+      'background-color': css.manual.field,
+      border: '1px solid ' + css.manual.line,
+      'border-radius': '12px',
+      outline: 'none',
+      transition: 'border-color .15s, box-shadow .15s',
+   }],
+   ['.manual-search:focus', {'border-color': css.manual.accent, 'box-shadow': '0 0 0 4px rgba(148, 184, 255, .18)'}],
+   ['.manual-search::placeholder', {color: css.manual.muted}],
+   ['.manual-results', {display: 'flex', 'flex-direction': 'column', flex: '1', 'min-height': '0'}],
+   ['.manual-body', {overflow: 'auto', padding: '4px 32px 28px'}],
+   ['.manual-section', {
+      'font-family': css.fonts.serif,
+      'font-size': '19px',
+      margin: '24px 0 4px',
+      'padding-bottom': '6px',
+      'border-bottom': '1px solid ' + css.manual.line,
+   }],
+   ['.manual-number', {color: css.manual.accent, 'margin-right': '10px', 'font-size': '15px'}],
+   ['.manual-item', {
+      display: 'grid',
+      'grid-template-columns': 'minmax(140px, 210px) 1fr',
+      gap: '6px 20px',
+      padding: '11px 0',
+      'border-bottom': '1px dashed ' + css.manual.line,
+   }],
+   ['.manual-term', {
+      'font-family': css.fonts.mono,
+      'font-size': '13.5px',
+      color: css.manual.accent,
+      'overflow-wrap': 'anywhere',
+      'padding-top': '2px',
+   }],
+   ['.manual-text', {'font-size': '14.5px', 'line-height': '1.55', color: css.manual.body}],
+   ['.manual-code', {
+      'font-family': css.fonts.mono,
+      'font-size': '12.5px',
+      color: css.manual.ink,
+      'background-color': css.manual.paper,
+      'border-radius': '5px',
+      padding: '1px 5px',
+   }],
+   ['.manual-try', {
+      'grid-column': '2',
+      'justify-self': 'start',
+      cursor: 'pointer',
+      'font-family': css.fonts.mono,
+      'font-size': '12.5px',
+      color: css.manual.ink,
+      'background-color': css.manual.paper,
+      border: '1px solid ' + css.manual.line,
+      'border-radius': '999px',
+      padding: '3px 12px',
+      transition: 'all .15s',
+   }],
+   ['.manual-try:hover', {color: css.colors.dmidnight, 'background-color': css.manual.accent, 'border-color': css.manual.accent}],
+   ['.manual-mark', {'background-color': css.manual.glow, color: css.manual.ink, 'border-radius': '3px'}],
+   ['.manual-empty', {'font-family': css.fonts.serif, 'font-size': '17px', color: css.manual.muted, 'text-align': 'center', padding: '48px 0'}],
+   ['.manual-foot', {
+      display: 'flex',
+      'justify-content': 'space-between',
+      padding: '10px 32px',
+      'font-size': '12.5px',
+      color: css.manual.muted,
+      'background-color': css.manual.paper,
+      'border-top': '1px solid ' + css.manual.line,
    }],
 ]
 
@@ -907,11 +1075,147 @@ views.graphTable = function (metric) {
    });
 }
 
+// *** MANUAL ***
+
+// The query language, as the `? info` popup shows it. Keep it in step with the readme.
+// Each entry is [term, explanation, example]: backticks in the explanation mark code, and clicking the example runs it.
+var MANUAL = [
+   {title: 'Words', items: [
+      ['word', 'Any log that contains the word.', 'timeout'],
+      ['word other', 'Terms combine with AND: logs that contain both words. Any term mixes with any other.', 'timeout checkout'],
+      ['request · Request', 'All-lowercase matches any case. Any uppercase letter makes the word case-sensitive.', 'Error'],
+      ['"..."', 'Quotes take symbols literally and keep spaces: `"hello there"`, `"status:500"`, `"@old"` search for that very text.', '"hello there"'],
+   ]},
+   {title: 'Fields & tags', items: [
+      ['field:value', 'The field contains the value. Dots reach nested fields (`cpu.cores`); numbers reach array elements, counting from 1 (`disks.1.free`).', 'path:login'],
+      ['tag:value', 'A tag contains the value. Tags take `=`, quotes and commas, just like fields.', 'tag:nginx'],
+      ['field=value', 'Exact match, case-sensitive; `field:"value"` is the same. `field="50"` matches both the number 50 and the text "50". Also works with `true` and `null`.', 'code=404'],
+      ['field:a,b', 'Any of the values (also with `=`). `a,,b` or `"a,b"` is the literal value `a,b`.', 'tag:nginx code=404,410'],
+      ['@has:FIELD', 'The log has the field, even if its value is null.', 'tag:api @not @has:user'],
+      ['@show:FIELD,...', 'Show only those fields, in that order (nested ones too). Time and tags are always shown.', 'tag:nginx @show:path,ip'],
+   ]},
+   {title: 'Numbers', items: [
+      ['> >= < <=', 'Compare as numbers when the value is a number, as text otherwise, or when quoted (`ms>"100"`).', 'tag:nginx code>=500'],
+   ]},
+   {title: 'Logic', items: [
+      ['@not TERM', 'Negates the next term.', 'tag:backup @not ok=true'],
+      ['A @or B', 'Either the term on the left or the one on the right.', 'level=error @or code>=500'],
+   ]},
+   {title: 'Time', items: [
+      ['@last:N', 'Only the last N days. `@lasty`, `@lastM`, `@lastd`, `@lasth`, `@lastm` and `@lasts` count in years, months, days, hours, minutes and seconds.', 'tag:nginx code>=500 @lasth:1'],
+      ['@from:N · @to:N', 'From N days ago, up to N days ago. They take the same units as `@last`.', 'tag:deploy @fromd:14 @tod:7'],
+   ]},
+   {title: 'Sorting', items: [
+      ['@sort:FIELD', 'Largest values of the field first, ties newest first. Logs without the field go last.', '@sort:ms'],
+      ['@sortr:FIELD', 'Smallest values first, ties oldest first. Logs without the field still go last.', '@sortr:ms'],
+      ['@old', 'Oldest first; the same as `@sortr` without a field.', 'tag:deploy @old'],
+   ]},
+   {title: 'Context & pages', items: [
+      ['@ctx:N', 'N neighboring logs on each side of each match.', 'timeout @ctx:5'],
+      ['@page:N', 'The Nth page of results. The arrows next to the count rewrite it for you.', '@page:2'],
+   ]},
+   {title: 'Graphs', items: [
+      ['@count · @count:FIELD', 'How many logs, or how many per value of the field. Every graph is daily, and takes the same units as `@last`: `@counth` is per hour.', 'tag:nginx @count:code @last:7'],
+      ['@sum:FIELD', 'Sum of the field.', 'tag:nginx path:/api @sumd:bytes'],
+      ['@avg · @min · @max', 'Average, minimum or maximum of the field: `@avg:FIELD`, `@min:FIELD`, `@max:FIELD`.', 'tag:health @maxh:cpu @last:1'],
+      ['@pN:FIELD', 'The Nth percentile of the field.', '@p95h:ms @last:1'],
+      ['@values · @values:FIELD', 'Distinct values of the field. Without a field, the field names in the matching logs, with how many logs have each: a quick way to see what fields your logs have.', '@values:ip @last:1'],
+      ['@group:FIELD,...', 'With any graph, one series per value of the field, or per combination of values with several fields (labelled `a · b`). A missing field shows as `(none)`.', 'tag:nginx @counth @group:path,code'],
+   ]},
+   {title: 'SQL', items: [
+      ['SELECT … · WITH …', 'A query starting with `SELECT` or `WITH` runs as raw SQL. Tick `sql` under the query to see the SQL any query compiles to.'],
+   ]},
+   {title: 'Recipes', items: [
+      ['Failed logins per hour', 'Filters and graphs combine: the graph is drawn over the logs that match.', 'path:login code=401 @counth'],
+      ['Server errors by path', 'Server errors per hour, stacked by path.', 'tag:nginx code>=500 @counth @group:path'],
+      ['Slowest endpoints today', 'The 95th percentile of response time per hour, one line per path.', '@p95h:ms @group:path @last:1'],
+      ['Slow checkouts', 'Slow checkouts per day, over the last month.', 'fn:checkout ms>1000 @countd @last:30'],
+      ['Failed SSH logins', 'Failed SSH logins per hour, from system logs.', 'sshd "Failed password" @counth'],
+      ['What happened last week', 'Deploys, starts and stops over the last seven days.', 'tag:deploy,start,stop @lastd:7'],
+   ]},
+];
+
+// Wraps every occurrence of the search words in a highlight. The capturing group makes split keep the matches, at the odd positions.
+var highlight = function (text, words) {
+   if (! words.length) return text;
+   var re = new RegExp ('(' + dale.go (words, function (word) {
+      return word.replace (/[.*+?^${}()|[\]\\]/g, '\\$&');
+   }).join ('|') + ')', 'gi');
+   return dale.go (text.split (re), function (part, k) {
+      return k % 2 ? ['span', {class: 'manual-mark'}, part] : part;
+   });
+}
+
+// An explanation, with its `code` set apart.
+var prose = function (text, words) {
+   return dale.go (text.split ('`'), function (part, k) {
+      return k % 2 ? ['code', {class: 'manual-code'}, highlight (part, words)] : highlight (part, words);
+   });
+}
+
+views.manual = function () {
+   return B.view (['manual', 'open'], function (open) {
+      if (! open) return ['div'];
+      var all = dale.acc (MANUAL, 0, function (n, section) {return n + section.items.length});
+      // A click on the backdrop closes; clicks inside the panel stop before reaching it.
+      return ['div', {class: 'manual-backdrop', onclick: B.ev ('set', ['manual', 'open'], false)}, ['div', {class: 'manual', role: 'dialog', 'aria-label': 'Query manual', onclick: 'event.stopPropagation ()'}, [
+         ['div', {class: 'manual-head'}, [
+            ['div', {class: 'flex items-center justify-between'}, [
+               ['span', {class: 'manual-title'}, 'How to ask destek'],
+               ['span', {class: 'manual-close', title: 'Close (Esc)', onclick: B.ev ('set', ['manual', 'open'], false)}, '×'],
+            ]],
+            ['p', {class: 'manual-lede'}, 'Terms combine with AND, and any term mixes with any other. Click an example to run it.'],
+            // Outside the view below, so typing doesn't redraw the input.
+            ['input', {
+               id: 'manual-search',
+               class: 'manual-search',
+               oninput: B.ev ('set', ['manual', 'search'], {raw: 'this.value'}),
+               placeholder: 'Search the manual: count, exact, last week, ssh…',
+               value: B.get (['manual', 'search']) || '',
+            }],
+         ]],
+         B.view (['manual', 'search'], function (search) {
+            // Every word must appear somewhere in the entry (or in its section's title).
+            var words = dale.fil ((search || '').toLowerCase ().split (/\s+/), '', function (word) {return word});
+            var shown = 0;
+            var sections = dale.fil (MANUAL, undefined, function (section) {
+               var items = dale.fil (section.items, undefined, function (item) {
+                  var haystack = (section.title + ' ' + item.join (' ')).toLowerCase ();
+                  if (dale.stop (words, false, function (word) {return haystack.indexOf (word) !== -1}) !== false) return item;
+               });
+               shown += items.length;
+               if (items.length) return {title: section.title, number: MANUAL.indexOf (section) + 1, items: items};
+            });
+            return ['div', {class: 'manual-results'}, [
+               ['div', {class: 'manual-body'}, sections.length ? dale.go (sections, function (section) {
+                  return ['div', [
+                     ['div', {class: 'manual-section'}, [['span', {class: 'manual-number'}, section.number], highlight (section.title, words)]],
+                     dale.go (section.items, function (item) {
+                        return ['div', {class: 'manual-item'}, [
+                           ['div', {class: 'manual-term'}, highlight (item [0], words)],
+                           ['div', {class: 'manual-text'}, prose (item [1], words)],
+                           item [2] ? ['span', {class: 'manual-try', title: 'Run this query', onclick: B.ev ('manual', 'try', item [2])}, ['↳ ', highlight (item [2], words)]] : '',
+                        ]];
+                     }),
+                  ]];
+               }) : ['div', {class: 'manual-empty'}, ['Nothing matches “' + search.trim () + '”. Try ', ['code', {class: 'manual-code'}, 'count'], ' or ', ['code', {class: 'manual-code'}, 'time'], '.']]],
+               ['div', {class: 'manual-foot'}, [
+                  ['span', words.length ? shown + ' of ' + all + ' entries' : all + ' entries'],
+                  ['span', 'Esc to close'],
+               ]],
+            ]];
+         }),
+      ]]];
+   });
+}
+
 views.main = function () {
    return ['div', {class: 'pa4 sans-serif'}, [
       ['style', css.style],
       // lith.css can't express @keyframes, so the pending pulse goes in as plain CSS.
       ['style', '@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}.pending{animation:pulse 1s ease-in-out infinite}'],
+      // Same for the manual's entrance and its one column on narrow screens.
+      ['style', '@keyframes manual-fade{from{opacity:0}}@keyframes manual-rise{from{opacity:0;transform:translateY(14px) scale(.98)}}@media (max-width:600px){.manual-item{grid-template-columns:1fr}.manual-try{grid-column:1}}'],
       B.view ('upload', function (upload) {
          var pending = upload && upload.pending, text, color = 'dgray';
          if (pending) text = 'Adding ' + upload.name + '…', color = 'dfield pending';
@@ -922,6 +1226,7 @@ views.main = function () {
          }
          return ['div', {class: 'flex items-center justify-end mb3'}, [
             text ? ['span', {class: color + ' f6 mr3'}, text] : '',
+            ['span', {class: 'b--dborder ba br2 dfield f6 mr2 ph3 pointer pv2', title: 'How to write queries', onclick: B.ev ('set', ['manual', 'open'], true)}, '? info'],
             // The file input stays hidden: the button opens it.
             ['input', {id: 'file', type: 'file', class: 'dn', onchange: B.ev ('upload', 'file', {raw: 'this.files [0]'})}],
             ['span', {class: 'b--dborder ba br2 f6 ph3 pv2 ' + (pending ? 'dborder' : 'dfield pointer'), title: 'Add logs from a file', onclick: pending ? undefined : "document.getElementById ('file').click ()"}, '+ add'],
@@ -1049,6 +1354,7 @@ views.main = function () {
          }
          return ['div', {class: 'code f6 logs'}, hasCtx ? views.context (logs, row) : dale.go (logs, row)];
       }),
+      views.manual (),
    ]];
 }
 
